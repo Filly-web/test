@@ -1,4 +1,5 @@
 import os
+import uuid
 from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
 from flask import Flask, render_template, request, redirect, url_for, flash, session, jsonify, send_file, abort
@@ -8,10 +9,11 @@ from flask_wtf.csrf import CSRFProtect
 from wtforms import StringField, SelectField, DateField, DecimalField, TextAreaField, SubmitField
 from wtforms.validators import DataRequired, Optional, Length, NumberRange
 from flask_migrate import Migrate
-from sqlalchemy import or_, func, delete, inspect, text
+from sqlalchemy import or_, func, delete, inspect, text, Boolean
 from werkzeug.utils import secure_filename
+from werkzeug.security import generate_password_hash, check_password_hash
 from io import BytesIO
-import csv, io, smtplib, ssl, logging, hashlib, hmac
+import csv, io, smtplib, ssl, logging, hashlib, hmac, re, json
 from email.message import EmailMessage
 from decimal import Decimal, InvalidOperation
 from sqlalchemy import UniqueConstraint
@@ -43,8 +45,21 @@ db = SQLAlchemy(app)
 csrf = CSRFProtect(app)
 migrate = Migrate(app, db)
 
+class CETTPUser(db.Model):
+    __tablename__ = "cettp_users"
+    id = db.Column(db.Integer, primary_key=True)
+    email = db.Column(db.String(254), unique=True, nullable=False, index=True)
+    full_name = db.Column(db.String(160), nullable=False)
+    role = db.Column(db.String(20), nullable=False, default="initiator")
+    password_hash = db.Column(db.String(255), nullable=False)
+    active = db.Column(db.Boolean, nullable=False, default=True)
+    must_change_password = db.Column(db.Boolean, nullable=False, default=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    created_by = db.Column(db.String(254))
+
+
 # Integrated EFD-to-Invoice utility, available from the portal selection screen.
-from efd_portal import efd_bp
+from efd_portal import efd_bp, make_verification_url, make_qr_image, normalize_time
 app.register_blueprint(efd_bp, url_prefix="/efd-invoice")
 
 STATUSES = [
@@ -180,6 +195,125 @@ class ReconciliationItem(db.Model):
     def variance(self):
         return Decimal(str(self.book_amount or 0)) - Decimal(str(self.tra_amount or 0))
 
+class VATReconBatch(db.Model):
+    __tablename__ = "vat_recon_batches"
+    id = db.Column(db.Integer, primary_key=True)
+    period = db.Column(db.String(7), nullable=False, index=True)
+    source = db.Column(db.String(30), nullable=False, index=True)
+    filename = db.Column(db.String(255), nullable=False)
+    file_sha256 = db.Column(db.String(64), nullable=False, unique=True, index=True)
+    row_count = db.Column(db.Integer, nullable=False, default=0)
+    imported_by = db.Column(db.String(120), nullable=False)
+    imported_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+
+
+class VATReconTransaction(db.Model):
+    __tablename__ = "vat_recon_transactions"
+    id = db.Column(db.Integer, primary_key=True)
+    batch_id = db.Column(db.Integer, db.ForeignKey("vat_recon_batches.id", ondelete="CASCADE"), nullable=False, index=True)
+    period = db.Column(db.String(7), nullable=False, index=True)
+    source = db.Column(db.String(30), nullable=False, index=True)
+    reference = db.Column(db.String(150), index=True)
+    transaction_date = db.Column(db.Date)
+    counterparty = db.Column(db.String(255), index=True)
+    tin = db.Column(db.String(40), index=True)
+    category = db.Column(db.String(100), index=True)
+    vat_rate = db.Column(db.Numeric(6,2))
+    taxable_value = db.Column(db.Numeric(20,2), nullable=False, default=0)
+    vat_amount = db.Column(db.Numeric(20,2), nullable=False, default=0)
+    gross_amount = db.Column(db.Numeric(20,2), nullable=False, default=0)
+    description = db.Column(db.Text)
+    batch = db.relationship("VATReconBatch", backref=db.backref("transactions", lazy=True, cascade="all, delete-orphan"))
+
+
+
+class EFDReconBatch(db.Model):
+    __tablename__ = "efd_recon_batches"
+    id = db.Column(db.Integer, primary_key=True)
+    period = db.Column(db.String(7), nullable=False, index=True)
+    source = db.Column(db.String(12), nullable=False, index=True)  # AIMS / TRA
+    filename = db.Column(db.String(255), nullable=False)
+    file_sha256 = db.Column(db.String(64), nullable=False, index=True)
+    row_count = db.Column(db.Integer, nullable=False, default=0)
+    imported_by = db.Column(db.String(180), nullable=False)
+    imported_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    is_current = db.Column(db.Boolean, nullable=False, default=True, index=True)
+
+
+class EFDReconRow(db.Model):
+    __tablename__ = "efd_recon_rows"
+    id = db.Column(db.Integer, primary_key=True)
+    batch_id = db.Column(db.Integer, db.ForeignKey("efd_recon_batches.id", ondelete="CASCADE"), nullable=False, index=True)
+    row_number = db.Column(db.Integer, nullable=False)
+    verification_code = db.Column(db.String(120), index=True)
+    policy_number = db.Column(db.String(120), index=True)
+    policy_status = db.Column(db.String(60))
+    transaction_type = db.Column(db.String(100))
+    transaction_date = db.Column(db.String(40))
+    customer_name = db.Column(db.String(255))
+    customer_tin = db.Column(db.String(60))
+    channel_name = db.Column(db.String(120))
+    amount = db.Column(db.String(60))  # Legacy amount field retained for compatibility
+    premium_ex_vat = db.Column(db.Numeric(20, 2))
+    vat_amount = db.Column(db.Numeric(20, 2))
+    raw_data = db.Column(db.Text)
+    batch = db.relationship("EFDReconBatch", backref=db.backref("rows", cascade="all, delete-orphan", lazy=True))
+
+class SupplierTINImportBatch(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    filename = db.Column(db.String(255), nullable=False)
+    imported_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    imported_by = db.Column(db.String(120))
+    added_tins = db.Column(db.Text, default='[]', nullable=False)
+    updated_count = db.Column(db.Integer, default=0)
+    @property
+    def added_count(self):
+        try: return len(__import__('json').loads(self.added_tins or '[]'))
+        except Exception: return 0
+
+class SupplierTINMaster(db.Model):
+    """Reusable supplier/agency TIN reference; TIN is stored as text."""
+    id = db.Column(db.Integer, primary_key=True)
+    tin = db.Column(db.String(40), nullable=False, unique=True, index=True)
+    agency_name = db.Column(db.String(240), nullable=False, index=True)
+    proprietor_name = db.Column(db.String(240))
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    updated_by = db.Column(db.String(120))
+    created_import_batch_id = db.Column(db.Integer, db.ForeignKey('supplier_tin_import_batch.id', ondelete='SET NULL'))
+
+
+class WHTTINBatch(db.Model):
+    # Explicit name is required because the acronym-heavy class name is
+    # otherwise auto-converted to a different table name by Flask-SQLAlchemy.
+    __tablename__ = "wht_tin_batch"
+    id = db.Column(db.Integer, primary_key=True)
+    filename = db.Column(db.String(255), nullable=False)
+    imported_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    imported_by = db.Column(db.String(120))
+    row_count = db.Column(db.Integer, default=0)
+    period = db.Column(db.String(7), index=True)  # YYYY-MM, optional
+
+
+class WHTTINLedgerRow(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    batch_id = db.Column(db.Integer, db.ForeignKey('wht_tin_batch.id', ondelete='CASCADE'), nullable=False, index=True)
+    sheet_name = db.Column(db.String(120), nullable=False)
+    ledger_type = db.Column(db.String(120), nullable=False)
+    row_number = db.Column(db.Integer, nullable=False)
+    raw_data = db.Column(db.Text, nullable=False)
+    supplier_name = db.Column(db.String(240), index=True)
+    matched_tin = db.Column(db.String(40))
+    candidate_tin = db.Column(db.String(40))
+    candidate_name = db.Column(db.String(240))
+    match_source = db.Column(db.String(40))
+    confidence = db.Column(db.Numeric(5,2), default=0)
+    match_status = db.Column(db.String(30), nullable=False, default='Unmatched', index=True)
+    reviewed_tin = db.Column(db.String(40))
+    reviewed_by = db.Column(db.String(120))
+    reviewed_at = db.Column(db.DateTime)
+    batch = db.relationship('WHTTINBatch', backref=db.backref('rows', lazy=True, cascade='all, delete-orphan'))
+
+
 class RegisterUpload(db.Model):
     """Monthly Premium Register upload history; stored separately to preserve existing V1.1 tables."""
     id = db.Column(db.Integer, primary_key=True)
@@ -251,6 +385,52 @@ class TaxDeadline(db.Model):
     created_by = db.Column(db.String(120), nullable=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+
+class EFDInvoiceRequest(db.Model):
+    __tablename__ = "efd_invoice_requests"
+    id = db.Column(db.Integer, primary_key=True)
+    reference = db.Column(db.String(32), unique=True, nullable=False, index=True)
+    requester_email = db.Column(db.String(180), nullable=False, index=True)
+    requester_name = db.Column(db.String(180), nullable=False)
+    supplier_name = db.Column(db.String(180), nullable=False)
+    supplier_tin = db.Column(db.String(40))
+    invoice_number = db.Column(db.String(100))
+    invoice_date = db.Column(db.Date)
+    amount = db.Column(db.Numeric(16,2))
+    currency = db.Column(db.String(10), default="TZS")
+    purpose = db.Column(db.Text, nullable=False)
+    original_filename = db.Column(db.String(255), nullable=False)
+    original_file_data = db.Column(db.LargeBinary, nullable=False)
+    verification_code = db.Column(db.String(100))
+    receipt_time = db.Column(db.String(20))
+    processed_filename = db.Column(db.String(255))
+    processed_file_data = db.Column(db.LargeBinary)
+    status = db.Column(db.String(40), nullable=False, default="Pending")
+    tax_notes = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+
+class DigitalTaxInvoice(db.Model):
+    __tablename__ = "digital_tax_invoices"
+    id = db.Column(db.Integer, primary_key=True)
+    request_id = db.Column(db.Integer, db.ForeignKey("efd_invoice_requests.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
+    invoice_data = db.Column(db.Text, nullable=False)
+    vat_rate = db.Column(db.String(3), nullable=False)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+
+class EFDRequestAudit(db.Model):
+    __tablename__ = "efd_request_audit"
+    id = db.Column(db.Integer, primary_key=True)
+    request_id = db.Column(db.Integer, nullable=False, index=True)
+    reference = db.Column(db.String(32), nullable=False)
+    actor = db.Column(db.String(180), nullable=False)
+    action = db.Column(db.String(80), nullable=False)
+    comment = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+
 
 
 class TaxDeadlineAudit(db.Model):
@@ -522,32 +702,15 @@ def _notification_recipients():
 
 
 def _central_send_email(module, event_key, subject, body, recipients=None, reference_id=None):
-    """Single outbound email transport and audit path for every CETTP module.
+    """Send email independently of best-effort audit persistence.
 
-    Yahoo SMTP is the default. Credentials are read only from Render environment
-    variables; no credential or app password is embedded in the source.
-    Returns (success, error_message).
+    A failure to write the audit row must never prevent the SMTP attempt.
+    Returns (delivered, error_message). Delivery is successful only after
+    SMTP send_message completes without raising an exception.
     """
-    recipients = recipients or _notification_recipients()
-    recipients = [str(x).strip() for x in recipients if str(x).strip()]
+    recipients = recipients if recipients is not None else _notification_recipients()
+    recipients = [str(x).strip() for x in (recipients or []) if str(x).strip()]
     recipient_label = ", ".join(recipients) if recipients else "NOT_CONFIGURED"
-    log = PortalEmailLog(module=(module or "portal")[:80], event_key=(event_key or "notification")[:100],
-        reference_id=reference_id, recipient=recipient_label[:1000], subject=(subject or "CETTP notification")[:255], status="pending", attempts=0)
-    db.session.add(log)
-    try:
-        db.session.flush()
-    except Exception:
-        db.session.rollback()
-        logger.exception("Unable to create central email audit record")
-        return False, "Unable to create email audit record."
-
-    if not recipients:
-        log.status = "not_configured"
-        log.error_message = "No recipient configured. Set CETTP_TAX_COMPLIANCE_EMAIL or a module-specific recipient."
-        db.session.commit()
-        logger.warning("Email not sent: no recipients configured (module=%s event=%s)", module, event_key)
-        return False, log.error_message
-
     host = os.environ.get("SMTP_HOST", "smtp.mail.yahoo.com").strip()
     try:
         port = int(os.environ.get("SMTP_PORT", "587"))
@@ -561,51 +724,74 @@ def _central_send_email(module, event_key, subject, body, recipients=None, refer
     except (TypeError, ValueError):
         timeout = 15
 
-
-    if not username or not password or not sender:
-        log.status = "not_configured"
-        log.error_message = "SMTP credentials incomplete. Set SMTP_USERNAME, SMTP_PASSWORD and SMTP_FROM in Render."
-        db.session.commit()
-        return False, log.error_message
-
-    message = EmailMessage()
-    message["Subject"] = subject or "CETTP notification"
-    message["From"] = sender
-    message["To"] = recipients[0]
-    if len(recipients) > 1:
-        message["Cc"] = ", ".join(recipients[1:])
-    message.set_content(body or "")
-
-    log.attempts = 1
-    try:
-        context = ssl.create_default_context()
-        if port == 465 or os.environ.get("SMTP_USE_SSL", "").strip().lower() in {"1", "true", "yes"}:
-            with smtplib.SMTP_SSL(host, port, timeout=timeout, context=context) as server:
-                server.ehlo()
-                server.login(username, password)
-                server.send_message(message)
-        else:
-            with smtplib.SMTP(host, port, timeout=timeout) as server:
-                server.ehlo()
-                if os.environ.get("SMTP_STARTTLS", "true").strip().lower() not in {"0", "false", "no"}:
-                    server.starttls(context=context)
+    delivered = False
+    delivery_error = None
+    if not recipients:
+        delivery_error = "No recipient configured."
+    elif not username or not password or not sender:
+        delivery_error = "SMTP credentials incomplete. Set SMTP_USERNAME, SMTP_PASSWORD and SMTP_FROM in Render."
+    else:
+        message = EmailMessage()
+        message["Subject"] = subject or "CETTP notification"
+        message["From"] = sender
+        message["To"] = recipients[0]
+        if len(recipients) > 1:
+            message["Cc"] = ", ".join(recipients[1:])
+        message.set_content(body or "")
+        try:
+            context = ssl.create_default_context()
+            if port == 465 or os.environ.get("SMTP_USE_SSL", "").strip().lower() in {"1", "true", "yes"}:
+                with smtplib.SMTP_SSL(host, port, timeout=timeout, context=context) as server:
                     server.ehlo()
-                server.login(username, password)
-                server.send_message(message)
-        log.status = "sent"
-        log.sent_at = datetime.utcnow()
-        log.error_message = None
-        db.session.commit()
-        logger.info("Central email delivered module=%s event=%s recipient_count=%s", module, event_key, len(recipients))
-        return True, None
-    except Exception as exc:
-        error = f"{type(exc).__name__}: {str(exc)[:1500]}"
-        log.status = "failed"
-        log.error_message = error[:2000]
-        db.session.commit()
-        logger.exception("Central email failed module=%s event=%s", module, event_key)
-        return False, error
+                    server.login(username, password)
+                    server.send_message(message)
+            else:
+                with smtplib.SMTP(host, port, timeout=timeout) as server:
+                    server.ehlo()
+                    if os.environ.get("SMTP_STARTTLS", "true").strip().lower() not in {"0", "false", "no"}:
+                        server.starttls(context=context)
+                        server.ehlo()
+                    server.login(username, password)
+                    server.send_message(message)
+            delivered = True
+        except Exception as exc:
+            delivery_error = f"{type(exc).__name__}: {str(exc)[:1500]}"
+            logger.exception("Central email delivery failed module=%s event=%s recipient=%s",
+                             module, event_key, recipient_label)
 
+    # Audit persistence is deliberately separate from delivery. A broken audit
+    # schema/transaction must not suppress an otherwise deliverable email.
+    try:
+        log = PortalEmailLog(
+            module=(module or "portal")[:80],
+            event_key=(event_key or "notification")[:100],
+            reference_id=reference_id,
+            recipient=recipient_label[:1000],
+            subject=(subject or "CETTP notification")[:255],
+            status=("sent" if delivered else
+                    ("not_configured" if delivery_error and
+                     any(k in delivery_error.lower() for k in ("no recipient", "not configured", "incomplete"))
+                     else "failed")),
+            attempts=1 if recipients and username and password and sender else 0,
+            error_message=(delivery_error[:2000] if delivery_error else None),
+            sent_at=(datetime.utcnow() if delivered else None),
+        )
+        db.session.add(log)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        logger.exception(
+            "Email was %s but central audit record could not be saved "
+            "(module=%s event=%s recipient=%s reference_id=%s)",
+            "delivered" if delivered else "not delivered",
+            module, event_key, recipient_label, reference_id
+        )
+
+    if delivered:
+        logger.info("Central email delivered module=%s event=%s recipient_count=%s",
+                    module, event_key, len(recipients))
+        return True, None
+    return False, delivery_error or "Email delivery failed."
 
 def send_new_request_notification(case):
     """Log and send one notification per initiated case via the central email service."""
@@ -748,7 +934,7 @@ def tax_email_test():
 
 @app.route("/notifications")
 def notifications():
-    if session.get("role") != "tax":
+    if session.get("role") not in ("tax", "admin"):
         return redirect(url_for("home"))
     actor = _tax_actor_name()
     rows = InAppNotification.query.order_by(InAppNotification.created_at.desc()).limit(250).all()
@@ -758,7 +944,7 @@ def notifications():
 
 @app.route("/notifications/<int:notification_id>/read", methods=["POST"])
 def mark_notification_read(notification_id):
-    if session.get("role") != "tax":
+    if session.get("role") not in ("tax", "admin"):
         return redirect(url_for("home"))
     notification = InAppNotification.query.get_or_404(notification_id)
     actor = _tax_actor_name()
@@ -771,7 +957,7 @@ def mark_notification_read(notification_id):
 
 @app.route("/notifications/read-all", methods=["POST"])
 def mark_all_notifications_read():
-    if session.get("role") != "tax":
+    if session.get("role") not in ("tax", "admin"):
         return redirect(url_for("home"))
     actor = _tax_actor_name()
     read_ids = {r.notification_id for r in InAppNotificationRead.query.filter_by(actor_name=actor).all()}
@@ -796,7 +982,7 @@ def _initiator_case_query():
 
 
 def _initiator_case_access(case):
-    if session.get("role") == "tax":
+    if session.get("role") in ("tax", "admin"):
         return True
     if session.get("role") == "initiator" and (case.initiator_name or "").strip().lower() == _initiator_email():
         return True
@@ -818,49 +1004,207 @@ def _notify_initiator(case, event_key, title, message):
 
 @app.route("/")
 def home():
-    return render_template("home.html")
+    if session.get("role"):
+        return redirect(url_for("initiator_dashboard" if session.get("role") == "initiator" else "dashboard"))
+    return redirect(url_for("login"))
 
 @app.route("/enter/tax", methods=["GET", "POST"])
 def enter_tax_role():
+    return redirect(url_for("login", next=request.args.get("next", "")))
+
+@app.route("/enter/initiator", methods=["GET", "POST"])
+def enter_initiator_role():
+    return redirect(url_for("login", next=request.args.get("next", "")))
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if session.get("role"):
+        return redirect(url_for("initiator_dashboard" if session.get("role") == "initiator" else "dashboard"))
     if request.method == "POST":
-        code = request.form.get("security_code", "")
-        if code == os.environ.get("TAX_ACCESS_CODE", "4823"):
-            session["role"] = "tax"
-            session["actor_name"] = request.form.get("actor_name", "").strip() or "Tax Compliance"
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
+        user = CETTPUser.query.filter(func.lower(CETTPUser.email) == email).first()
+        if user and user.active and check_password_hash(user.password_hash, password):
+            session.clear()
+            # Keep the established tax workspace role for administrators so existing
+            # tax-module guards and navigation remain backward compatible.
+            session["role"] = "initiator" if user.role == "initiator" else "tax"
+            session["is_admin"] = (user.role == "admin")
+            session["user_id"] = user.id
+            session["actor_name"] = user.full_name
+            session["initiator_email"] = user.email if user.role == "initiator" else ""
+            # First-login password changes are optional in this release.
             target = request.args.get("next", "")
             if target.startswith("/") and not target.startswith("//"):
                 return redirect(target)
-            return redirect(url_for("dashboard"))
-        flash("Access Denied", "danger")
-    return render_template("tax_access.html")
+            return redirect(url_for("initiator_dashboard" if user.role == "initiator" else "dashboard"))
+        flash("Invalid email or password, or account is inactive.", "danger")
+    return render_template("login.html")
 
+@app.route("/change-password", methods=["GET", "POST"])
+def change_password():
+    user_id = session.get("user_id")
+    if not user_id:
+        return redirect(url_for("login"))
+    user = CETTPUser.query.get(user_id)
+    if not user:
+        session.clear(); return redirect(url_for("login"))
+    if request.method == "POST":
+        new_password = request.form.get("new_password", "")
+        confirm = request.form.get("confirm_password", "")
+        valid_credential = new_password.isdigit() and len(new_password) == 4 if user.role == "initiator" else len(new_password) >= 8
+        if not valid_credential:
+            flash("Initiator PIN must be exactly 4 digits." if user.role == "initiator" else "Password must be at least 8 characters.", "danger")
+        elif new_password != confirm:
+            flash("Passwords do not match.", "danger")
+        else:
+            user.password_hash = generate_password_hash(new_password)
+            user.must_change_password = False
+            db.session.commit()
+            flash("Password updated successfully.", "success")
+            return redirect(url_for("initiator_dashboard" if user.role == "initiator" else "dashboard"))
+    return render_template("change_password.html")
 
-@app.route("/enter/initiator", methods=["GET", "POST"])
-@csrf.exempt
-def enter_initiator_role():
-    # Pilot mode: email is the username only; no OTP, password or verification code.
-    # CSRF is exempted only for this email-only entry endpoint.
+def _admin_required():
+    if not session.get("is_admin"):
+        abort(403)
+
+@app.route("/admin/users", methods=["GET", "POST"])
+def admin_users():
+    _admin_required()
     if request.method == "POST":
         email = request.form.get("email", "").strip().lower()
-        import re
-        if not email or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
-            flash("Enter a valid email address to continue.", "danger")
-            return render_template("initiator_access.html")
-        session.clear()
-        session["role"] = "initiator"
-        session["actor_name"] = email
-        session["initiator_email"] = email
-        return redirect(url_for("initiator_dashboard"))
-    return render_template("initiator_access.html")
+        name = request.form.get("full_name", "").strip()
+        role = request.form.get("role", "initiator")
+        password = request.form.get("password", "")
+        if role not in ("initiator", "tax", "admin"):
+            flash("Invalid role selected.", "danger")
+        elif not email or "@" not in email or not name or (role == "initiator" and not (password.isdigit() and len(password) == 4)) or (role != "initiator" and len(password) < 8):
+            flash("Enter a valid work email and name. Initiators require a 4-digit numeric PIN; Admin and Tax Compliance users require at least 8 characters.", "danger")
+        elif CETTPUser.query.filter(func.lower(CETTPUser.email) == email).first():
+            flash("A user with that email already exists.", "danger")
+        else:
+            new_user = CETTPUser(email=email, full_name=name, role=role, password_hash=generate_password_hash(password), active=True, must_change_password=False, created_by=session.get("actor_name"))
+            db.session.add(new_user)
+            db.session.commit()
+            portal_url = os.environ.get("CETTP_PORTAL_URL", "https://cettp-portal.onrender.com/").strip()
+            credential_label = "PIN" if role == "initiator" else "Password"
+            role_label = "Initiator" if role == "initiator" else ("Tax Compliance" if role == "tax" else "Administrator")
+            email_subject = "CETTP Portal Access – Your Login Credentials"
+            email_body = f"""Dear {name},
+
+You have been assigned access to the CETTP Tax Compliance Portal.
+
+Please use the credentials below to log in to the portal:
+
+Portal link: {portal_url}
+Login credentials:
+Email: {email}
+{credential_label}: {password}
+
+Please click the link above to access the portal using your assigned credentials. Keep your login credentials secure and do not share them with anyone.
+
+The portal is intended to facilitate our tax compliance processes, improve coordination, and make our internal workflows more efficient.
+
+Let's keep our Tax Compliance Together. Ahsante sana.
+
+Yours,
+Filbert
+Tax and Compliance Officer
+Britam Insurance (Tanzania) Limited
+"""
+            sent, email_error = _central_send_email("user_access", "account_created", email_subject, email_body, recipients=[email], reference_id=new_user.id)
+            if sent:
+                flash("User account created successfully. Access notification email sent.", "success")
+            else:
+                flash(f"User account created, but access email failed: {email_error or 'Unknown error'}. Check SMTP settings and resend by resetting the credential.", "warning")
+            return redirect(url_for("admin_users"))
+    users = CETTPUser.query.order_by(CETTPUser.role, CETTPUser.full_name).all()
+    return render_template("admin_users.html", users=users)
+
+@app.route("/admin/users/<int:user_id>/role", methods=["POST"])
+def admin_user_role(user_id):
+    _admin_required()
+    user = CETTPUser.query.get_or_404(user_id)
+    new_role = request.form.get("role", "")
+    if new_role not in ("initiator", "tax", "admin"):
+        flash("Invalid role selected.", "danger")
+    elif user.id == session.get("user_id") and user.role == "admin" and new_role != "admin":
+        flash("You cannot remove your own administrator role while signed in.", "warning")
+    elif user.role == "admin" and new_role != "admin" and user.active and CETTPUser.query.filter_by(role="admin", active=True).count() <= 1:
+        flash("Cannot demote the last active administrator.", "warning")
+    else:
+        user.role = new_role
+        db.session.commit()
+        flash("User role updated.", "success")
+    return redirect(url_for("admin_users"))
+
+@app.route("/admin/users/<int:user_id>/toggle", methods=["POST"])
+def admin_user_toggle(user_id):
+    _admin_required()
+    user = CETTPUser.query.get_or_404(user_id)
+    if user.id == session.get("user_id"):
+        flash("You cannot deactivate your own account while signed in.", "warning")
+    elif user.role == "admin" and user.active and CETTPUser.query.filter_by(role="admin", active=True).count() <= 1:
+        flash("Cannot deactivate the last active administrator.", "warning")
+    else:
+        user.active = not user.active
+        db.session.commit()
+        flash("User access status updated.", "success")
+    return redirect(url_for("admin_users"))
+
+@app.route("/admin/users/<int:user_id>/reset-password", methods=["POST"])
+def admin_user_reset_password(user_id):
+    _admin_required()
+    user = CETTPUser.query.get_or_404(user_id)
+    password = request.form.get("password", "")
+    valid_credential = password.isdigit() and len(password) == 4 if user.role == "initiator" else len(password) >= 8
+    if not valid_credential:
+        flash("Initiator PIN must be exactly 4 digits." if user.role == "initiator" else "Password must be at least 8 characters.", "danger")
+    else:
+        user.password_hash = generate_password_hash(password)
+        user.must_change_password = False
+        db.session.commit()
+        portal_url = os.environ.get("CETTP_PORTAL_URL", "https://cettp-portal.onrender.com/").strip()
+        credential_label = "PIN" if user.role == "initiator" else "Password"
+        email_subject = "CETTP Portal Access – Your Login Credentials"
+        email_body = f"""Dear {user.full_name},
+
+You have been assigned access to the CETTP Tax Compliance Portal.
+
+Please use the credentials below to log in to the portal:
+
+Portal link: {portal_url}
+Login credentials:
+Email: {user.email}
+{credential_label}: {password}
+
+Please click the link above to access the portal using your assigned credentials. Keep your login credentials secure and do not share them with anyone.
+
+The portal is intended to facilitate our tax compliance processes, improve coordination, and make our internal workflows more efficient.
+
+Let's keep our Tax Compliance Together. Ahsante sana.
+
+Yours,
+Filbert
+Tax and Compliance Officer
+Britam Insurance (Tanzania) Limited
+"""
+        sent, email_error = _central_send_email("user_access", "credential_reset", email_subject, email_body, recipients=[user.email], reference_id=user.id)
+        if sent:
+            flash("Credential reset successfully and updated credentials emailed to the user.", "success")
+        else:
+            flash(f"Credential reset successfully, but email failed: {email_error or 'Unknown error'}.", "warning")
+    return redirect(url_for("admin_users"))
 
 @app.route("/logout")
 def logout():
     session.clear()
-    return redirect(url_for("home"))
+    return redirect(url_for("login"))
 
 @app.route("/dashboard")
 def dashboard():
-    if session.get("role") != "tax":
+    if session.get("role") not in ("tax", "admin"):
         return redirect(url_for("home"))
     total = Case.query.count()
     open_cases = Case.query.filter(Case.workflow_status != "Closed").count()
@@ -923,7 +1267,7 @@ def initiator_notification_read(notification_id):
 
 @app.route("/cases")
 def cases():
-    if session.get("role") not in ("tax", "initiator"):
+    if session.get("role") not in ("tax", "admin", "initiator"):
         return redirect(url_for("home"))
     q = request.args.get("q", "").strip()
     status = request.args.get("status", "")
@@ -968,7 +1312,7 @@ def delete_case(case_id):
 
 @app.route("/cases/export.xlsx")
 def cases_export():
-    if session.get("role") not in ("tax", "initiator"):
+    if session.get("role") not in ("tax", "admin", "initiator"):
         return redirect(url_for("home"))
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment
@@ -1034,7 +1378,7 @@ def attachment_too_large(_error):
 
 @app.route("/cases/<int:case_id>/attachments/upload", methods=["POST"])
 def upload_case_attachments(case_id):
-    if session.get("role") not in ("initiator", "tax"):
+    if session.get("role") not in ("initiator", "tax", "admin"):
         return redirect(url_for("home"))
     case = Case.query.get_or_404(case_id)
     _initiator_case_access(case)
@@ -1061,7 +1405,7 @@ def upload_case_attachments(case_id):
 
 @app.route("/cases/<int:case_id>/attachments/<int:attachment_id>/download")
 def download_case_attachment(case_id, attachment_id):
-    if session.get("role") not in ("initiator", "tax"):
+    if session.get("role") not in ("initiator", "tax", "admin"):
         return redirect(url_for("home"))
     case = Case.query.get_or_404(case_id)
     _initiator_case_access(case)
@@ -1086,7 +1430,7 @@ def delete_case_attachment(case_id, attachment_id):
 
 @app.route("/cases/new", methods=["GET", "POST"])
 def new_case():
-    if session.get("role") not in ("initiator", "tax"):
+    if session.get("role") not in ("initiator", "tax", "admin"):
         return redirect(url_for("home"))
     form = CaseForm()
     # Initiators do not submit the Initiator name field. Remove only the
@@ -1169,7 +1513,7 @@ def new_case():
 
 @app.route("/cases/<int:case_id>/edit", methods=["GET", "POST"])
 def edit_case(case_id):
-    if session.get("role") not in ("tax", "initiator"):
+    if session.get("role") not in ("tax", "admin", "initiator"):
         return redirect(url_for("home"))
     case = Case.query.get_or_404(case_id)
     _initiator_case_access(case)
@@ -1190,7 +1534,7 @@ def edit_case(case_id):
                 if isinstance(value, str):
                     value = value.strip() or None
                 setattr(case, name, value)
-            if role == "tax":
+            if role in ("tax", "admin"):
                 case.initiator_name = (form.initiator_name.data or case.initiator_name).strip()
             else:
                 case.initiator_name = _initiator_email()
@@ -1211,7 +1555,7 @@ def edit_case(case_id):
                 _notify_initiator(case, f"tax-amendment:{datetime.utcnow().strftime('%Y%m%d%H%M%S%f')}",
                     "Tax Compliance amended your request", f"Tax Compliance updated details on case {case.reference}. Open the case to review the changes.")
             db.session.commit()
-            flash("Case details updated successfully." if role == "tax" else "Your changes have been saved and the request resubmitted to Tax Compliance.", "success")
+            flash("Case details updated successfully." if role in ("tax", "admin") else "Your changes have been saved and the request resubmitted to Tax Compliance.", "success")
             return redirect(url_for("case_detail", case_id=case.id))
         except Exception:
             db.session.rollback()
@@ -1224,7 +1568,7 @@ def edit_case(case_id):
 
 @app.route("/cases/<int:case_id>")
 def case_detail(case_id):
-    if session.get("role") not in ("tax", "initiator"):
+    if session.get("role") not in ("tax", "admin", "initiator"):
         return redirect(url_for("home"))
     case = Case.query.get_or_404(case_id)
     _initiator_case_access(case)
@@ -1232,7 +1576,7 @@ def case_detail(case_id):
 
 @app.route("/cases/<int:case_id>/tax-update", methods=["GET", "POST"])
 def tax_update(case_id):
-    if session.get("role") != "tax":
+    if session.get("role") not in ("tax", "admin"):
         flash("Tax Compliance access is required.", "danger")
         return redirect(url_for("home"))
     case = Case.query.get_or_404(case_id)
@@ -1265,7 +1609,7 @@ def tax_update(case_id):
 
 @app.route("/cases/<int:case_id>/history")
 def case_history(case_id):
-    if session.get("role") != "tax":
+    if session.get("role") not in ("tax", "admin"):
         return redirect(url_for("home"))
     case = Case.query.get_or_404(case_id)
     return render_template("history.html", case=case)
@@ -1274,7 +1618,7 @@ def case_history(case_id):
 RECON_COLUMNS = ["period", "source", "reference", "counterparty", "category", "book_amount", "tra_amount", "notes"]
 
 def _tax_required():
-    if session.get("role") != "tax":
+    if session.get("role") not in ("tax", "admin"):
         flash("Tax Compliance access is required.", "danger")
         return False
     return True
@@ -1384,6 +1728,1073 @@ def reconciliation_delete(item_id):
     db.session.delete(item); db.session.commit()
     flash("Reconciliation row deleted.", "success")
     return redirect(url_for("reconciliation_home", type=kind))
+
+# Transaction-level VAT reconciliation workspace (separate from the VAT control-account ledger).
+VAT_RECON_SOURCES = {
+    "AIMS_PREMIUM": "AIMS Premium Register",
+    "AIMS_COMMISSION": "AIMS Commission Register",
+    "EFDMS": "EFDMS Fiscal Transactions",
+    "GL_OUTPUT": "General Ledger – Output VAT / Sales",
+    "GL_INPUT": "General Ledger – Input VAT",
+    "VAT_RETURN": "TRA VAT Return Summary",
+}
+VAT_RECON_HEADERS = ["period", "reference", "transaction_date", "counterparty", "tin", "category", "vat_rate", "taxable_value", "vat_amount", "gross_amount", "description"]
+
+
+def _vat_recon_decimal(value, field, row_number):
+    if value in (None, ""):
+        return Decimal("0.00")
+    try:
+        return Decimal(str(value).replace(",", "").strip()).quantize(Decimal("0.01"))
+    except Exception:
+        raise ValueError(f"Row {row_number}: invalid {field} value '{value}'.")
+
+
+def _vat_recon_date(value):
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    raw = str(value).strip()
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%m/%d/%Y"):
+        try: return datetime.strptime(raw[:10], fmt).date()
+        except ValueError: pass
+    raise ValueError(f"Invalid transaction_date '{value}'. Use YYYY-MM-DD or DD/MM/YYYY.")
+
+
+def _vat_recon_norm(value):
+    return "".join(ch for ch in str(value or "").upper().strip() if ch.isalnum())
+
+
+def _vat_recon_analysis(period, batches):
+    txns = VATReconTransaction.query.filter_by(period=period).order_by(VATReconTransaction.id.asc()).all()
+    grouped = {}
+    for t in txns:
+        key = _vat_recon_norm(t.reference)
+        if not key:
+            continue
+        grouped.setdefault(key, {}).setdefault(t.source, []).append(t)
+    exceptions = []
+    matched = 0
+    for key, sources in grouped.items():
+        aims = sources.get("AIMS_PREMIUM", []) + sources.get("AIMS_COMMISSION", [])
+        efd = sources.get("EFDMS", [])
+        if aims and efd:
+            av = sum((Decimal(str(x.taxable_value or 0)) for x in aims), Decimal("0"))
+            ev = sum((Decimal(str(x.taxable_value or 0)) for x in efd), Decimal("0"))
+            at = sum((Decimal(str(x.vat_amount or 0)) for x in aims), Decimal("0"))
+            et = sum((Decimal(str(x.vat_amount or 0)) for x in efd), Decimal("0"))
+            if abs(av-ev) > Decimal("1.00") or abs(at-et) > Decimal("1.00"):
+                exceptions.append({"reference": aims[0].reference or efd[0].reference, "type": "Value variance", "aims_value": av, "efd_value": ev, "aims_vat": at, "efd_vat": et, "category": aims[0].category or efd[0].category, "counterparty": aims[0].counterparty or efd[0].counterparty})
+            else:
+                matched += 1
+        elif aims:
+            exceptions.append({"reference": aims[0].reference, "type": "Missing EFDMS record", "aims_value": sum((Decimal(str(x.taxable_value or 0)) for x in aims), Decimal("0")), "efd_value": Decimal("0"), "aims_vat": sum((Decimal(str(x.vat_amount or 0)) for x in aims), Decimal("0")), "efd_vat": Decimal("0"), "category": aims[0].category, "counterparty": aims[0].counterparty})
+        elif efd:
+            exceptions.append({"reference": efd[0].reference, "type": "Missing AIMS record", "aims_value": Decimal("0"), "efd_value": sum((Decimal(str(x.taxable_value or 0)) for x in efd), Decimal("0")), "aims_vat": Decimal("0"), "efd_vat": sum((Decimal(str(x.vat_amount or 0)) for x in efd), Decimal("0")), "category": efd[0].category, "counterparty": efd[0].counterparty})
+    # Arithmetic validation is only performed where the source explicitly supplies a VAT rate.
+    for t in txns:
+        if t.vat_rate is not None:
+            expected = (Decimal(str(t.taxable_value or 0)) * Decimal(str(t.vat_rate)) / Decimal("100")).quantize(Decimal("0.01"))
+            actual = Decimal(str(t.vat_amount or 0))
+            if abs(expected - actual) > Decimal("1.00"):
+                exceptions.append({"reference": t.reference, "type": "VAT arithmetic variance", "aims_value": Decimal(str(t.taxable_value or 0)) if t.source.startswith("AIMS") else Decimal("0"), "efd_value": Decimal(str(t.taxable_value or 0)) if t.source == "EFDMS" else Decimal("0"), "aims_vat": actual if t.source.startswith("AIMS") else Decimal("0"), "efd_vat": actual if t.source == "EFDMS" else Decimal("0"), "category": t.category, "counterparty": t.counterparty})
+    totals = {}
+    for source, label in VAT_RECON_SOURCES.items():
+        rows = [x for x in txns if x.source == source]
+        totals[source] = {"label": label, "count": len(rows), "taxable": sum((Decimal(str(x.taxable_value or 0)) for x in rows), Decimal("0")), "vat": sum((Decimal(str(x.vat_amount or 0)) for x in rows), Decimal("0")), "gross": sum((Decimal(str(x.gross_amount or 0)) for x in rows), Decimal("0"))}
+    return txns, totals, exceptions, matched
+
+
+
+def _efd_code(value):
+    """Normalize a source verification code without changing its content."""
+    return re.sub(r"\s+", "", str(value or "").strip()).upper()
+
+
+def _efd_match_code(value):
+    """AIMS appends _HHMMSS to TaxEfdCode; TRA stores only the base code."""
+    code = _efd_code(value)
+    return code.split("_", 1)[0] if code else ""
+
+
+def _efd_money(value):
+    """Convert Excel/CSV monetary values to Decimal without inventing zeroes."""
+    if value in (None, ""):
+        return None
+    if isinstance(value, Decimal):
+        return value.quantize(Decimal("0.01"))
+    cleaned = str(value).strip().replace(",", "")
+    cleaned = re.sub(r"[^0-9.\-]", "", cleaned)
+    try:
+        return Decimal(cleaned).quantize(Decimal("0.01")) if cleaned not in ("", ".", "-", "-.") else None
+    except InvalidOperation:
+        return None
+
+
+
+def _efd_period_mismatch(row, period):
+    value = (row.transaction_date or "").strip()
+    if not value:
+        return False
+    parsed = None
+    for candidate in (value[:10], value.split(" ")[0]):
+        for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%m/%d/%Y"):
+            try:
+                parsed = datetime.strptime(candidate, fmt).date()
+                break
+            except (TypeError, ValueError):
+                pass
+        if parsed:
+            break
+    return bool(parsed and parsed.strftime("%Y-%m") != period)
+
+
+def _efd_amount_decimal(value):
+    if value in (None, ""):
+        return None
+    cleaned = re.sub(r"[^0-9.\\-]", "", str(value).replace(",", ""))
+    try:
+        return Decimal(cleaned) if cleaned not in ("", ".", "-", "-.") else None
+    except InvalidOperation:
+        return None
+
+def _efd_normalize_header(value):
+    return re.sub(r"[^a-z0-9]", "", str(value or "").strip().lower())
+
+
+def _efd_header_map(values, source):
+    """Map normalized header names to zero-based column indexes."""
+    normalized = {}
+    for idx, value in enumerate(values):
+        key = _efd_normalize_header(value)
+        if key and key not in normalized:
+            normalized[key] = idx
+    required = "taxefdcode" if source == "AIMS" else "rctvnum"
+    if required not in normalized:
+        raise ValueError(
+            f"Could not identify the {source} verification-code column. "
+            f"{'AIMS requires TaxEfdCode' if source == 'AIMS' else 'TRA requires RCTVNUM'}."
+        )
+    return normalized
+
+
+def _efd_col(headers, *names):
+    for name in names:
+        key = _efd_normalize_header(name)
+        if key in headers:
+            return headers[key]
+    return None
+
+
+def _efd_parse_value(values, index):
+    return values[index] if index is not None and index < len(values) else None
+
+
+def _parse_efd_upload(content, filename, source):
+    """Stream an AIMS/TRA worksheet once; do not index worksheets by row.
+
+    OpenPyXL's read-only iterator avoids materialising cell objects for every
+    row. reset_dimensions() also prevents inflated worksheet dimension
+    metadata (often caused by formatting) from forcing a huge rectangular scan.
+    """
+    source = (source or "").upper().strip()
+    if source not in ("AIMS", "TRA"):
+        raise ValueError("Unsupported EFD report source.")
+    filename = (filename or "").lower()
+    workbook = None
+    stream = None
+    try:
+        if filename.endswith(".csv"):
+            stream = io.StringIO(content.decode("utf-8-sig"))
+            row_iter = iter(csv.reader(stream))
+        elif filename.endswith((".xlsx", ".xlsm")):
+            workbook = load_workbook(
+                BytesIO(content), read_only=True, data_only=True,
+                keep_links=False
+            )
+            if not workbook.sheetnames:
+                raise ValueError("The workbook contains no worksheets.")
+            ws = workbook[workbook.sheetnames[0]]
+            try:
+                ws.reset_dimensions()
+            except Exception:
+                pass
+            row_iter = ws.iter_rows(values_only=True, max_col=64)
+        else:
+            raise ValueError("Unsupported file type. Upload XLSX, XLSM or CSV.")
+
+        header_row = None
+        headers = None
+        for row_no, values in enumerate(row_iter, start=1):
+            if row_no > 30:
+                break
+            if not values or not any(v not in (None, "") for v in values):
+                continue
+            try:
+                headers = _efd_header_map(values, source)
+                header_row = row_no
+                break
+            except ValueError:
+                continue
+        if headers is None:
+            raise ValueError(
+                f"Could not find a valid {source} header row in the first 30 rows."
+            )
+
+        code_col = _efd_col(headers, "TaxEfdCode" if source == "AIMS" else "RCTVNUM")
+        policy_col = _efd_col(headers, "PolicyNo", "Policy Number", "PolicyNo.", "Policy")
+        status_col = _efd_col(headers, "PolicyStatus", "Policy Status", "Status")
+        txn_col = _efd_col(headers, "TXNType", "Transaction Type", "Type", "Receipt Type")
+        date_col = _efd_col(headers, "Date", "Transaction Date", "Receipt Date", "RctDate")
+        name_col = _efd_col(headers, "ClientName", "Customer Name", "Name", "Taxpayer Name")
+        tin_col = _efd_col(headers, "ClientTIN", "Customer TIN", "TIN")
+        channel_col = _efd_col(headers, "TXNChannelName", "Transaction Channel", "Channel")
+        # Prefer explicit headers; fall back to the agreed source report columns:
+        # AIMS AW = premium exclusive of VAT, AY = VAT; TRA H = VAT-exclusive,
+        # J = VAT. The original source layouts are retained in raw_data.
+        if source == "AIMS":
+            premium_col = _efd_col(headers, "Premium Exclusive of VAT", "Premium Ex VAT", "Taxable Premium")
+            vat_col = _efd_col(headers, "VAT Amount", "VAT", "VATAmount")
+            if premium_col is None: premium_col = 48  # Excel AW
+            if vat_col is None: vat_col = 50          # Excel AY
+        else:
+            premium_col = _efd_col(headers, "Amount Exclusive of VAT", "VAT Exclusive Amount", "Taxable Amount", "Amount")
+            vat_col = _efd_col(headers, "VAT Amount", "VAT", "VATAmount")
+            if premium_col is None: premium_col = 7   # Excel H
+            if vat_col is None: vat_col = 9           # Excel J
+        amount_col = premium_col
+        receipt_time_col = _efd_col(headers, "Receipt Time", "RctTime", "Time")
+        z_number_col = _efd_col(headers, "Z#", "Z Number", "ZNumber")
+        # Keep only reconciliation-relevant values in raw_data, rather than
+        # serialising every unrelated source column for every transaction.
+        selected = {
+            "verification_code": code_col, "policy_number": policy_col,
+            "policy_status": status_col, "transaction_type": txn_col,
+            "transaction_date": date_col, "customer_name": name_col,
+            "customer_tin": tin_col, "channel_name": channel_col,
+            "amount": amount_col, "premium_ex_vat": premium_col,
+            "vat_amount": vat_col, "receipt_time": receipt_time_col,
+            "z_number": z_number_col,
+        }
+        parsed = []
+        for row_no, values in enumerate(row_iter, start=header_row + 1):
+            if not values or not any(v not in (None, "") for v in values):
+                continue
+            code = _efd_code(_efd_parse_value(values, code_col))
+            policy = str(_efd_parse_value(values, policy_col) or "").strip() if policy_col is not None else ""
+            status = str(_efd_parse_value(values, status_col) or "").strip() if status_col is not None else ""
+            txn = str(_efd_parse_value(values, txn_col) or "").strip() if txn_col is not None else ""
+            # Keep legitimate rows even when code/policy/type are blank; an
+            # otherwise populated row is a compliance exception, not junk.
+            if not any(_efd_parse_value(values, idx) not in (None, "") for idx in selected.values() if idx is not None):
+                continue
+            record = {
+                "row_number": row_no,
+                "verification_code": code or None,
+                "policy_number": policy or None,
+                "policy_status": status or None,
+                "transaction_type": txn or None,
+                "transaction_date": str(_efd_parse_value(values, date_col) or "")[:40] if date_col is not None else None,
+                "customer_name": str(_efd_parse_value(values, name_col) or "")[:255] if name_col is not None else None,
+                "customer_tin": str(_efd_parse_value(values, tin_col) or "")[:60] if tin_col is not None else None,
+                "channel_name": str(_efd_parse_value(values, channel_col) or "")[:120] if channel_col is not None else None,
+                "amount": str(_efd_parse_value(values, amount_col) if _efd_parse_value(values, amount_col) is not None else "")[:60] if amount_col is not None else None,
+                "premium_ex_vat": _efd_money(_efd_parse_value(values, premium_col)),
+                "vat_amount": _efd_money(_efd_parse_value(values, vat_col)),
+            }
+            record["raw_data"] = json.dumps({
+                key: (str(_efd_parse_value(values, idx)) if _efd_parse_value(values, idx) is not None else None)
+                for key, idx in selected.items() if idx is not None
+            }, ensure_ascii=False)
+            parsed.append(record)
+        return parsed
+    except (UnicodeDecodeError, csv.Error) as exc:
+        raise ValueError("The CSV file is not valid UTF-8 CSV data.") from exc
+    except Exception as exc:
+        # Keep user-facing errors useful without leaking internals or secrets.
+        if isinstance(exc, ValueError):
+            raise
+        logger.exception("Unable to read EFD workbook %s", filename)
+        raise ValueError(
+            "The workbook is corrupt, password-protected, or not a supported Excel file."
+        ) from exc
+    finally:
+        if workbook is not None:
+            try:
+                workbook.close()
+            except Exception:
+                pass
+        if stream is not None:
+            stream.close()
+
+
+@app.route("/efd-compliance", methods=["GET"])
+def efd_compliance_home():
+    if not _tax_required():
+        return redirect(url_for("home"))
+    periods = [b.period for b in EFDReconBatch.query.order_by(EFDReconBatch.period.desc()).all()]
+    period = request.args.get("period", "").strip()
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period):
+        period = periods[0] if periods else datetime.utcnow().strftime("%Y-%m")
+    batch_history = EFDReconBatch.query.filter_by(period=period).order_by(EFDReconBatch.imported_at.desc()).all()
+    batches = {b.source: b for b in batch_history if b.is_current}
+    aims_rows = batches.get("AIMS").rows if batches.get("AIMS") else []
+    tra_rows = batches.get("TRA").rows if batches.get("TRA") else []
+    aims_codes = {}
+    tra_codes = {}
+    for row in aims_rows:
+        if row.verification_code:
+            aims_codes.setdefault(_efd_match_code(row.verification_code), []).append(row)
+    for row in tra_rows:
+        if row.verification_code:
+            tra_codes.setdefault(_efd_match_code(row.verification_code), []).append(row)
+    matched = sorted(set(aims_codes) & set(tra_codes))
+    amount_discrepancies = []
+    financial_missing = []
+    matched_records = []
+    financial_tolerance = Decimal("0.01")
+    for code in matched:
+        # Never pair duplicate codes automatically: the match is ambiguous.
+        if len(aims_codes[code]) != 1 or len(tra_codes[code]) != 1:
+            continue
+        aims_row, tra_row = aims_codes[code][0], tra_codes[code][0]
+        ap = _efd_money(aims_row.premium_ex_vat)
+        tp = _efd_money(tra_row.premium_ex_vat)
+        av = _efd_money(aims_row.vat_amount)
+        tv = _efd_money(tra_row.vat_amount)
+        premium_diff = (ap - tp) if ap is not None and tp is not None else None
+        vat_diff = (av - tv) if av is not None and tv is not None else None
+        premium_status = "Not Available" if premium_diff is None else ("Match" if abs(premium_diff) <= financial_tolerance else "Variance")
+        vat_status = "Not Available" if vat_diff is None else ("Match" if abs(vat_diff) <= financial_tolerance else "Variance")
+        financial_status = "Variance" if "Variance" in (premium_status, vat_status) else ("Not Available" if "Not Available" in (premium_status, vat_status) else "Match")
+        record = {"code": code, "aims": aims_row, "tra": tra_row,
+                  "aims_premium": ap, "tra_premium": tp, "premium_difference": premium_diff,
+                  "aims_vat": av, "tra_vat": tv, "vat_difference": vat_diff,
+                  "premium_status": premium_status, "vat_status": vat_status,
+                  "financial_status": financial_status}
+        matched_records.append(record)
+        if financial_status == "Variance":
+            amount_discrepancies.append(record)
+        elif financial_status == "Not Available":
+            financial_missing.append(record)
+    period_discrepancies = [
+        ("AIMS", r) for r in aims_rows if _efd_period_mismatch(r, period)
+    ] + [
+        ("TRA", r) for r in tra_rows if _efd_period_mismatch(r, period)
+    ]
+    missing_tra = [r for code, rows in aims_codes.items() if code not in tra_codes for r in rows]
+    missing_aims = [r for code, rows in tra_codes.items() if code not in aims_codes for r in rows]
+    duplicate_aims = [(code, rows) for code, rows in aims_codes.items() if len(rows) > 1]
+    duplicate_tra = [(code, rows) for code, rows in tra_codes.items() if len(rows) > 1]
+    cancelled = [r for r in aims_rows if (r.policy_status or "").upper() == "CANCELLED" or "CANCELLATION" in (r.transaction_type or "").upper()]
+    cancelled_codes_missing = [r for r in cancelled if r.verification_code and _efd_match_code(r.verification_code) not in tra_codes]
+    cancelled_still_in_tra = [r for r in cancelled if r.verification_code and _efd_match_code(r.verification_code) in tra_codes]
+    no_code = [r for r in aims_rows if not r.verification_code]
+    bankassurance_no_code = [r for r in no_code if "BANK" in (r.channel_name or "").upper()]
+    if not batches.get("AIMS") or not batches.get("TRA"):
+        monthly_status = "Awaiting Upload"
+    elif (missing_tra or missing_aims or no_code or duplicate_aims or duplicate_tra
+          or cancelled or bankassurance_no_code or amount_discrepancies or financial_missing or period_discrepancies):
+        monthly_status = "Exceptions Identified"
+    else:
+        monthly_status = "Reconciled"
+    financial_totals = {
+        "aims_premium": sum((_efd_money(r.premium_ex_vat) or Decimal("0") for r in aims_rows), Decimal("0")),
+        "aims_vat": sum((_efd_money(r.vat_amount) or Decimal("0") for r in aims_rows), Decimal("0")),
+        "tra_premium": sum((_efd_money(r.premium_ex_vat) or Decimal("0") for r in tra_rows), Decimal("0")),
+        "tra_vat": sum((_efd_money(r.vat_amount) or Decimal("0") for r in tra_rows), Decimal("0")),
+    }
+    financial_totals["premium_difference"] = financial_totals["aims_premium"] - financial_totals["tra_premium"]
+    financial_totals["vat_difference"] = financial_totals["aims_vat"] - financial_totals["tra_vat"]
+
+    # Independent pagination per reconciliation category. Summary counts above
+    # are calculated from the complete period before search or pagination.
+    search_query = request.args.get("q", "").strip().lower()
+    try:
+        page_size = int(request.args.get("page_size", "10"))
+    except (TypeError, ValueError):
+        page_size = 10
+    if page_size not in (10, 25, 50):
+        page_size = 10
+
+    def item_search_text(item):
+        if isinstance(item, dict):
+            values = [item.get("code", "")]
+            for key in ("aims", "tra"):
+                row = item.get(key)
+                if row is not None:
+                    values.extend([getattr(row, field, "") or "" for field in (
+                        "verification_code", "policy_number", "customer_name",
+                        "transaction_type", "transaction_date", "policy_status", "channel_name")])
+            return " ".join(map(str, values)).lower()
+        if isinstance(item, (tuple, list)):
+            return " ".join(item_search_text(value) for value in item).lower()
+        if isinstance(item, (str, int, float, Decimal)):
+            return str(item).lower()
+        return " ".join(str(getattr(item, field, "") or "") for field in (
+            "verification_code", "policy_number", "customer_name", "transaction_type",
+            "transaction_date", "policy_status", "channel_name")).lower()
+
+    category_values = {
+        "matched_records": matched_records, "missing_tra": missing_tra,
+        "missing_aims": missing_aims, "duplicate_aims": duplicate_aims,
+        "duplicate_tra": duplicate_tra, "cancelled": cancelled,
+        "cancelled_codes_missing": cancelled_codes_missing,
+        "cancelled_still_in_tra": cancelled_still_in_tra, "no_code": no_code,
+        "bankassurance_no_code": bankassurance_no_code,
+        "amount_discrepancies": amount_discrepancies,
+        "financial_missing": financial_missing,
+        "period_discrepancies": period_discrepancies,
+    }
+    category_counts = {key: len(values) for key, values in category_values.items()}
+    page_info = {}
+    page_args = request.args.to_dict(flat=True)
+    page_args.update({"period": period, "page_size": str(page_size)})
+    for key, values in category_values.items():
+        filtered = [item for item in values if not search_query or search_query in item_search_text(item)]
+        try:
+            page_number = max(1, int(request.args.get("page_" + key, "1")))
+        except (TypeError, ValueError):
+            page_number = 1
+        total = len(filtered)
+        pages = max(1, (total + page_size - 1) // page_size)
+        page_number = min(page_number, pages)
+        start = (page_number - 1) * page_size
+        page_args[f"page_{key}"] = str(max(1, page_number - 1))
+        previous_url = url_for("efd_compliance_home", **page_args) if page_number > 1 else None
+        page_args[f"page_{key}"] = str(min(pages, page_number + 1))
+        next_url = url_for("efd_compliance_home", **page_args) if page_number < pages else None
+        page_args[f"page_{key}"] = str(page_number)
+        page_info[key] = {"page": page_number, "pages": pages, "total": total,
+                          "start": start + 1 if total else 0,
+                          "end": min(start + page_size, total),
+                          "previous_url": previous_url, "next_url": next_url}
+        category_values[key] = filtered[start:start + page_size]
+
+    return render_template("efd_compliance.html", periods=sorted(set(periods), reverse=True),
+        period=period, batches=batches, batch_history=batch_history, monthly_status=monthly_status, bankassurance_no_code=category_values["bankassurance_no_code"],
+        matched_records=category_values["matched_records"], financial_missing=category_values["financial_missing"], financial_totals=financial_totals,
+        page_info=page_info, category_counts=category_counts, search_query=search_query, page_size=page_size,
+        aims_count=len(aims_rows), tra_count=len(tra_rows),
+        matched_count=sum(1 for code in matched if len(aims_codes[code]) == 1 and len(tra_codes[code]) == 1), missing_tra=category_values["missing_tra"], missing_aims=category_values["missing_aims"],
+        duplicate_aims=category_values["duplicate_aims"], duplicate_tra=category_values["duplicate_tra"], cancelled=category_values["cancelled"],
+        cancelled_codes_missing=category_values["cancelled_codes_missing"], cancelled_still_in_tra=category_values["cancelled_still_in_tra"],
+        no_code=category_values["no_code"], amount_discrepancies=category_values["amount_discrepancies"],
+        period_discrepancies=period_discrepancies)
+
+
+@app.route("/efd-compliance/upload", methods=["POST"])
+def efd_compliance_upload():
+    if not _tax_required():
+        return redirect(url_for("home"))
+    period = request.form.get("period", "").strip()
+    source = request.form.get("source", "").upper().strip()
+    upload = request.files.get("file")
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period) or source not in ("AIMS", "TRA"):
+        flash("Select a valid reporting month and source.", "danger")
+        return redirect(url_for("efd_compliance_home"))
+    if not upload or not upload.filename:
+        flash("Choose an AIMS or TRA report to upload.", "warning")
+        return redirect(url_for("efd_compliance_home", period=period))
+    filename = secure_filename(upload.filename)
+    if filename.rsplit(".", 1)[-1].lower() not in {"xlsx", "xlsm", "csv"}:
+        flash("Upload an XLSX, XLSM or CSV report.", "danger")
+        return redirect(url_for("efd_compliance_home", period=period))
+    # Keep the endpoint limit below Flask's 40 MB request cap while allowing
+    # larger monthly TRA workbooks. Read one byte beyond the limit to detect
+    # oversize uploads without loading an unbounded request body.
+    max_upload_bytes = 35 * 1024 * 1024
+    content = upload.stream.read(max_upload_bytes + 1)
+    if not content or len(content) > max_upload_bytes:
+        flash("The file is empty or exceeds the 35 MB EFD report limit.", "danger")
+        return redirect(url_for("efd_compliance_home", period=period))
+    digest = hashlib.sha256(content).hexdigest()
+    duplicate = EFDReconBatch.query.filter_by(period=period, source=source, file_sha256=digest).first()
+    existing = EFDReconBatch.query.filter_by(period=period, source=source, is_current=True).first()
+    explicit_admin_replace = session.get("role") == "admin" and request.form.get("replace") == "yes"
+    # Permit an explicit Admin replacement of an older import of the same file.
+    # This is needed when an import is reprocessed after adding new source fields.
+    if duplicate and not (existing and explicit_admin_replace):
+        flash("This exact file has already been uploaded for the selected month.", "warning")
+        return redirect(url_for("efd_compliance_home", period=period))
+    if existing and not explicit_admin_replace:
+        flash(f"A {source} batch already exists for {period}. Only CETTP Admin can replace it; confirm replacement explicitly.", "warning")
+        return redirect(url_for("efd_compliance_home", period=period))
+    try:
+        parsed = _parse_efd_upload(content, filename, source)
+        if existing:
+            existing.is_current = False
+        batch = EFDReconBatch(period=period, source=source, filename=filename,
+            file_sha256=digest, row_count=len(parsed),
+            imported_by=session.get("email") or session.get("actor_name") or "Unknown",
+            is_current=True)
+        db.session.add(batch)
+        db.session.flush()
+        # Insert in bounded batches. This avoids oversized executemany payloads
+        # and keeps PostgreSQL/SQLite parameter and memory usage predictable for
+        # large TRA exports (including 2,000+ rows). All chunks remain in the
+        # same database transaction, so a failed chunk rolls back the whole file.
+        inserted = 0
+        chunk_size = 250
+        for offset in range(0, len(parsed), chunk_size):
+            chunk = parsed[offset:offset + chunk_size]
+            db.session.bulk_insert_mappings(
+                EFDReconRow,
+                [dict(batch_id=batch.id, **record) for record in chunk],
+                render_nulls=True,
+            )
+            inserted += len(chunk)
+            db.session.flush()
+        if inserted != len(parsed):
+            raise RuntimeError(
+                f"Import row count mismatch: parsed {len(parsed)}, inserted {inserted}."
+            )
+        db.session.commit()
+        flash(f"{source} report uploaded for {period}: {len(parsed):,} rows imported.", "success")
+    except Exception as exc:
+        db.session.rollback()
+        logger.exception(
+            "EFD compliance upload failed period=%s source=%s filename=%s bytes=%s parsed_rows=%s",
+            period, source, filename, len(content), len(locals().get("parsed", [])),
+        )
+        # Show actionable validation errors, but avoid exposing database/driver
+        # internals or credentials to end users.
+        if isinstance(exc, (ValueError, RuntimeError)):
+            message = str(exc)
+        else:
+            message = (
+                "The report could not be saved. No rows were committed. "
+                "Check the workbook for invalid cell values and try again; "
+                "the technical error has been recorded for the administrator."
+            )
+        flash(f"EFD report upload failed: {message}", "danger")
+    return redirect(url_for("efd_compliance_home", period=period))
+
+
+@app.route("/efd-compliance/batch/<int:batch_id>/delete", methods=["POST"])
+def efd_compliance_delete_batch(batch_id):
+    # Both Tax Compliance and CETTP Admin can remove an uploaded report.
+    # Initiators and other roles are denied server-side, regardless of UI.
+    if session.get("role") not in ("tax", "admin"):
+        abort(403)
+    batch = EFDReconBatch.query.get_or_404(batch_id)
+    period, source, was_current = batch.period, batch.source, batch.is_current
+    try:
+        # Explicitly delete children first rather than relying on the database's
+        # ON DELETE CASCADE setting, which may differ between SQLite and Render
+        # PostgreSQL deployments.
+        EFDReconRow.query.filter_by(batch_id=batch.id).delete(synchronize_session=False)
+        db.session.delete(batch)
+        db.session.flush()
+        if was_current:
+            previous = (EFDReconBatch.query
+                .filter_by(period=period, source=source)
+                .order_by(EFDReconBatch.imported_at.desc(), EFDReconBatch.id.desc())
+                .first())
+            if previous:
+                previous.is_current = True
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        logger.exception("EFD compliance batch deletion failed batch_id=%s", batch_id)
+        flash("The report could not be deleted. No deletion was committed; contact the administrator.", "danger")
+        return redirect(url_for("efd_compliance_home", period=period))
+    flash(f"{source} batch for {period} and its imported rows were deleted.", "success")
+    return redirect(url_for("efd_compliance_home", period=period))
+
+
+
+@app.route("/efd-compliance/export.xlsx")
+def efd_compliance_export():
+    if not _tax_required():
+        return redirect(url_for("home"))
+    period = request.args.get("period", "").strip()
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period):
+        abort(400)
+    batches = {b.source: b for b in EFDReconBatch.query.filter_by(period=period, is_current=True).all()}
+    aims_rows = batches.get("AIMS").rows if batches.get("AIMS") else []
+    tra_rows = batches.get("TRA").rows if batches.get("TRA") else []
+    aims_codes, tra_codes = {}, {}
+    for row in aims_rows:
+        if row.verification_code: aims_codes.setdefault(_efd_match_code(row.verification_code), []).append(row)
+    for row in tra_rows:
+        if row.verification_code: tra_codes.setdefault(_efd_match_code(row.verification_code), []).append(row)
+    wb = Workbook()
+    summary = wb.active
+    summary.title = "Monthly Summary"
+    summary.append(["EFD Compliance Reconciliation", period])
+    summary.append(["AIMS records", len(aims_rows)])
+    summary.append(["TRA records", len(tra_rows)])
+    summary.append(["Matched verification codes (unique one-to-one)", sum(1 for c in set(aims_codes) & set(tra_codes) if len(aims_codes[c]) == 1 and len(tra_codes[c]) == 1)])
+    summary.append(["Ambiguous duplicate code groups", sum(1 for c in set(aims_codes) & set(tra_codes) if len(aims_codes[c]) > 1 or len(tra_codes[c]) > 1)])
+    summary.append(["AIMS codes missing in TRA", sum(len(v) for k,v in aims_codes.items() if k not in tra_codes)])
+    summary.append(["TRA codes missing in AIMS", sum(len(v) for k,v in tra_codes.items() if k not in aims_codes)])
+    summary.append(["AIMS records without code", sum(1 for r in aims_rows if not r.verification_code)])
+    matched_records = []
+    amount_discrepancies = []
+    financial_missing = []
+    for code in sorted(set(aims_codes) & set(tra_codes)):
+        if len(aims_codes[code]) != 1 or len(tra_codes[code]) != 1:
+            continue
+        ar, tr = aims_codes[code][0], tra_codes[code][0]
+        ap, tp = _efd_money(ar.premium_ex_vat), _efd_money(tr.premium_ex_vat)
+        av, tv = _efd_money(ar.vat_amount), _efd_money(tr.vat_amount)
+        pdiff = ap - tp if ap is not None and tp is not None else None
+        vdiff = av - tv if av is not None and tv is not None else None
+        pstatus = "Not Available" if pdiff is None else ("Match" if abs(pdiff) <= Decimal("0.01") else "Variance")
+        vstatus = "Not Available" if vdiff is None else ("Match" if abs(vdiff) <= Decimal("0.01") else "Variance")
+        fstatus = "Variance" if "Variance" in (pstatus, vstatus) else ("Not Available" if "Not Available" in (pstatus, vstatus) else "Match")
+        matched_records.append([ar.policy_number, ar.customer_name, ar.transaction_type,
+            ar.verification_code, code, tr.verification_code,
+            ap, av, tp, tv, pdiff, vdiff, "Matched", fstatus])
+        if fstatus == "Variance":
+            amount_discrepancies.append([code, ar.policy_number, ar.row_number, tr.row_number,
+                ap, tp, pdiff, av, tv, vdiff])
+        elif fstatus == "Not Available":
+            financial_missing.append([code, ar.policy_number, ar.row_number, tr.row_number,
+                ap, av, tp, tv, pstatus, vstatus])
+    period_discrepancies = [
+        [source, r.row_number, r.verification_code, r.transaction_date]
+        for source, rows in (("AIMS", aims_rows), ("TRA", tra_rows))
+        for r in rows if _efd_period_mismatch(r, period)
+    ]
+    summary.append(["Amount discrepancies", len(amount_discrepancies)])
+    summary.append(["Out-of-period dates", len(period_discrepancies)])
+    summary.append(["Cancelled AIMS transactions", sum(1 for r in aims_rows if (r.policy_status or "").upper()=="CANCELLED" or "CANCELLATION" in (r.transaction_type or "").upper())])
+    summary.append(["Bankassurance without code", sum(1 for r in aims_rows if not r.verification_code and "BANK" in (r.channel_name or "").upper())])
+    sum_amt = lambda rows, attr: sum((_efd_money(getattr(r, attr)) or Decimal("0") for r in rows), Decimal("0"))
+    aims_premium_total, aims_vat_total = sum_amt(aims_rows, "premium_ex_vat"), sum_amt(aims_rows, "vat_amount")
+    tra_premium_total, tra_vat_total = sum_amt(tra_rows, "premium_ex_vat"), sum_amt(tra_rows, "vat_amount")
+    summary.append(["AIMS premium exclusive of VAT", str(aims_premium_total)])
+    summary.append(["AIMS VAT", str(aims_vat_total)])
+    summary.append(["TRA amount exclusive of VAT", str(tra_premium_total)])
+    summary.append(["TRA VAT", str(tra_vat_total)])
+    summary.append(["Aggregate premium difference (AIMS less TRA)", str(aims_premium_total-tra_premium_total)])
+    summary.append(["Aggregate VAT difference (AIMS less TRA)", str(aims_vat_total-tra_vat_total)])
+    summary.append(["Matched policy-level financial variances", len(amount_discrepancies)])
+    summary.append(["Matched policy-level amounts unavailable", len(financial_missing)])
+    summary.append(["AIMS rows missing premium amount", sum(1 for r in aims_rows if _efd_money(r.premium_ex_vat) is None)])
+    summary.append(["AIMS rows missing VAT amount", sum(1 for r in aims_rows if _efd_money(r.vat_amount) is None)])
+    summary.append(["TRA rows missing exclusive amount", sum(1 for r in tra_rows if _efd_money(r.premium_ex_vat) is None)])
+    summary.append(["TRA rows missing VAT amount", sum(1 for r in tra_rows if _efd_money(r.vat_amount) is None)])
+    def add_sheet(title, headers, rows):
+        ws = wb.create_sheet(title); ws.append(headers)
+        for row in rows: ws.append(row)
+        ws.freeze_panes = "A2"; ws.auto_filter.ref = ws.dimensions
+        for cell in ws[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="123B66")
+        for col in ws.columns:
+            letter = get_column_letter(col[0].column)
+            ws.column_dimensions[letter].width = min(max(max(len(str(c.value or "")) for c in col[:250])+2, 12), 40)
+    add_sheet("Policy Reconciliation", ["Policy Number","Customer","Transaction Type","Original AIMS Code","Normalised Code","TRA Code","AIMS Premium Ex VAT","AIMS VAT","TRA Ex VAT","TRA VAT","Premium Difference","VAT Difference","EFD Verification Status","Financial Status"], matched_records)
+    add_sheet("AIMS Missing in TRA", ["AIMS row","Verification code","Policy","Status","Transaction type","Date","Customer","TIN","Premium Ex VAT","VAT"],
+        [[r.row_number,r.verification_code,r.policy_number,r.policy_status,r.transaction_type,r.transaction_date,r.customer_name,r.customer_tin,r.premium_ex_vat,r.vat_amount] for k,rs in aims_codes.items() if k not in tra_codes for r in rs])
+    add_sheet("TRA Missing in AIMS", ["TRA row","Verification code","Reference / policy","Type","Date","Customer","TIN","Amount Ex VAT","VAT"],
+        [[r.row_number,r.verification_code,r.policy_number,r.transaction_type,r.transaction_date,r.customer_name,r.customer_tin,r.premium_ex_vat,r.vat_amount] for k,rs in tra_codes.items() if k not in aims_codes for r in rs])
+    add_sheet("Duplicate AIMS Codes", ["Normalised Code","AIMS row","Original Verification Code","Policy","Customer","Transaction Type","Premium Ex VAT","VAT"],
+        [[code,r.row_number,r.verification_code,r.policy_number,r.customer_name,r.transaction_type,r.premium_ex_vat,r.vat_amount] for code,rows in aims_codes.items() if len(rows)>1 for r in rows])
+    add_sheet("Duplicate TRA Codes", ["Normalised Code","TRA row","TRA Verification Code","Policy / Reference","Customer","Transaction Type","Amount Ex VAT","VAT"],
+        [[code,r.row_number,r.verification_code,r.policy_number,r.customer_name,r.transaction_type,r.premium_ex_vat,r.vat_amount] for code,rows in tra_codes.items() if len(rows)>1 for r in rows])
+    add_sheet("Cancelled AIMS", ["AIMS row","Policy","Verification code","Status","Transaction type","Code in TRA","Premium Ex VAT","VAT"],
+        [[r.row_number,r.policy_number,r.verification_code,r.policy_status,r.transaction_type,"Yes" if r.verification_code and _efd_match_code(r.verification_code) in tra_codes else "No / no code",r.premium_ex_vat,r.vat_amount] for r in aims_rows if (r.policy_status or "").upper()=="CANCELLED" or "CANCELLATION" in (r.transaction_type or "").upper()])
+    add_sheet("Missing EFD Code", ["AIMS row","Policy","Status","Transaction type","Channel","Customer","TIN","Premium Ex VAT","VAT"],
+        [[r.row_number,r.policy_number,r.policy_status,r.transaction_type,r.channel_name,r.customer_name,r.customer_tin,r.premium_ex_vat,r.vat_amount] for r in aims_rows if not r.verification_code])
+    add_sheet("Amount Discrepancies", ["Verification code","Policy","AIMS row","TRA row","AIMS Premium Ex VAT","TRA Premium Ex VAT","Premium Difference","AIMS VAT","TRA VAT","VAT Difference"], amount_discrepancies)
+    add_sheet("Amounts Unavailable", ["Verification code","Policy","AIMS row","TRA row","AIMS Premium Ex VAT","AIMS VAT","TRA Ex VAT","TRA VAT","Premium Status","VAT Status"], financial_missing)
+    add_sheet("Period Discrepancies", ["Source","Row","Verification code","Transaction / receipt date"], period_discrepancies)
+    data=BytesIO(); wb.save(data); data.seek(0)
+    return send_file(data,mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",as_attachment=True,download_name=f"CETTP_EFD_Compliance_{period}.xlsx")
+
+
+@app.route("/vat-reconciliation", methods=["GET"])
+def vat_reconciliation_home():
+    if not _tax_required(): return redirect(url_for("home"))
+    periods = sorted({x.period for x in VATReconBatch.query.all()}, reverse=True)
+    period = request.args.get("period", "").strip() or (periods[0] if periods else datetime.utcnow().strftime("%Y-%m"))
+    batches = VATReconBatch.query.filter_by(period=period).order_by(VATReconBatch.imported_at.desc()).all()
+    txns, totals, exceptions, matched = _vat_recon_analysis(period, batches)
+    return render_template("vat_reconciliation.html", periods=periods, period=period, batches=batches, totals=totals, exceptions=exceptions, matched=matched, transaction_count=len(txns), sources=VAT_RECON_SOURCES)
+
+
+@app.route("/vat-reconciliation/template.csv")
+def vat_reconciliation_template():
+    if not _tax_required(): return redirect(url_for("home"))
+    out = io.StringIO(); writer = csv.writer(out); writer.writerow(VAT_RECON_HEADERS)
+    writer.writerow([datetime.utcnow().strftime("%Y-%m"), "INV-0001", datetime.utcnow().strftime("%Y-%m-%d"), "Example insured", "", "General Insurance Premium", "18", "1000000", "180000", "1180000", "Replace sample row with actual transaction"])
+    data = io.BytesIO(out.getvalue().encode("utf-8-sig")); data.seek(0)
+    return send_file(data, mimetype="text/csv", as_attachment=True, download_name="CETTP_VAT_Reconciliation_Import_Template.csv")
+
+
+@app.route("/vat-reconciliation/import", methods=["POST"])
+def vat_reconciliation_import():
+    if not _tax_required(): return redirect(url_for("home"))
+    source = request.form.get("source", "").upper().strip()
+    period = request.form.get("period", "").strip()
+    f = request.files.get("file")
+    if source not in VAT_RECON_SOURCES or not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period):
+        flash("Select a valid source and reporting period (YYYY-MM).", "danger"); return redirect(url_for("vat_reconciliation_home"))
+    if not f or not f.filename:
+        flash("Choose a CSV or XLSX source file.", "warning"); return redirect(url_for("vat_reconciliation_home", period=period))
+    filename = secure_filename(f.filename) or "vat_source.xlsx"; content = f.read()
+    if not content or len(content) > 25 * 1024 * 1024:
+        flash("The file is empty or exceeds the 25 MB limit.", "danger"); return redirect(url_for("vat_reconciliation_home", period=period))
+    digest = hashlib.sha256(content).hexdigest()
+    if VATReconBatch.query.filter_by(file_sha256=digest).first():
+        flash("This exact source file has already been imported. Duplicate import was prevented.", "warning"); return redirect(url_for("vat_reconciliation_home", period=period))
+    try:
+        if filename.lower().endswith(".csv"):
+            rows = list(csv.DictReader(io.StringIO(content.decode("utf-8-sig"))))
+        elif filename.lower().endswith((".xlsx", ".xlsm")):
+            wb = load_workbook(io.BytesIO(content), read_only=True, data_only=True); ws = wb.active
+            iterator = ws.iter_rows(values_only=True); headers = [str(v or "").strip().lower() for v in next(iterator, [])]
+            rows = [dict(zip(headers, row)) for row in iterator]; wb.close()
+        else: raise ValueError("Only .csv, .xlsx or .xlsm files are supported.")
+        cleaned=[]
+        for idx, row in enumerate(rows, start=2):
+            row={str(k or "").strip().lower():v for k,v in row.items()}
+            if not any(v not in (None, "") for v in row.values()): continue
+            required=[c for c in ("reference", "taxable_value", "vat_amount") if c not in row]
+            if required: raise ValueError("Missing required column(s): " + ", ".join(required) + ". Download the standard template.")
+            row_period=str(row.get("period") or period).strip()
+            if not str(row.get("reference") or "").strip(): raise ValueError(f"Row {idx}: transaction reference is required for traceable matching.")
+            if row_period != period: raise ValueError(f"Row {idx}: period {row_period} does not match selected period {period}.")
+            taxable=_vat_recon_decimal(row.get("taxable_value"), "taxable_value", idx)
+            vat=_vat_recon_decimal(row.get("vat_amount"), "vat_amount", idx)
+            gross=_vat_recon_decimal(row.get("gross_amount"), "gross_amount", idx) if row.get("gross_amount") not in (None, "") else taxable+vat
+            rate=_vat_recon_decimal(row.get("vat_rate"), "vat_rate", idx) if row.get("vat_rate") not in (None, "") else None
+            cleaned.append(VATReconTransaction(period=period, source=source, reference=str(row.get("reference") or "").strip()[:150], transaction_date=_vat_recon_date(row.get("transaction_date")), counterparty=str(row.get("counterparty") or "").strip()[:255] or None, tin=str(row.get("tin") or "").strip()[:40] or None, category=str(row.get("category") or "").strip()[:100] or None, vat_rate=rate, taxable_value=taxable, vat_amount=vat, gross_amount=gross, description=str(row.get("description") or "").strip() or None))
+        if not cleaned: raise ValueError("The file contains no transaction rows.")
+        batch=VATReconBatch(period=period, source=source, filename=filename[:255], file_sha256=digest, row_count=len(cleaned), imported_by=session.get("actor_name", "Tax Compliance"))
+        db.session.add(batch); db.session.flush()
+        for x in cleaned: x.batch_id=batch.id
+        db.session.add_all(cleaned); db.session.commit()
+        flash(f"Imported {len(cleaned)} {VAT_RECON_SOURCES[source]} transaction(s) for {period}.", "success")
+    except Exception as exc:
+        db.session.rollback(); flash(f"VAT import failed: {exc}", "danger")
+    return redirect(url_for("vat_reconciliation_home", period=period))
+
+
+@app.route("/vat-reconciliation/batch/<int:batch_id>/delete", methods=["POST"])
+def vat_reconciliation_delete_batch(batch_id):
+    if not _tax_required(): return redirect(url_for("home"))
+    batch=VATReconBatch.query.get_or_404(batch_id); period=batch.period
+    db.session.delete(batch); db.session.commit()
+    flash("Selected VAT source batch and its imported rows were deleted. Other source batches and existing VAT control-account records were retained.", "success")
+    return redirect(url_for("vat_reconciliation_home", period=period))
+
+
+@app.route("/vat-reconciliation/exceptions.csv")
+def vat_reconciliation_exceptions_export():
+    if not _tax_required(): return redirect(url_for("home"))
+    period=request.args.get("period", "").strip()
+    _, _, exceptions, _ = _vat_recon_analysis(period, [])
+    out=io.StringIO(); w=csv.writer(out); w.writerow(["Period","Reference","Exception","Counterparty","Category","AIMS taxable value","EFDMS taxable value","AIMS VAT","EFDMS VAT"])
+    for x in exceptions: w.writerow([period,x["reference"],x["type"],x["counterparty"],x["category"],x["aims_value"],x["efd_value"],x["aims_vat"],x["efd_vat"]])
+    data=io.BytesIO(out.getvalue().encode("utf-8-sig")); data.seek(0)
+    return send_file(data,mimetype="text/csv",as_attachment=True,download_name=f"VAT_Exceptions_{period}.csv")
+
+
+# WHT TIN Master and combined multi-sheet ledger matching
+WHT_NAMED_LEDGERS = {
+    'MEDICAL REINSURANCE PREMIUM': 'Medical Reinsurance Premium',
+    'GI REINSURANCE PREMIUM': 'GI Reinsurance Premium',
+    'PRIOR PERIODS': 'Prior Periods',
+    'SMART BROKERS': 'Smart Brokers',
+    'NON SMART AGENCIES': 'Non-Smart Agencies',
+}
+WHT_LEDGER_HEADERS = ['GL Date', 'Natural Account Description', 'Transaction Number', 'Batch Name',
+    'Supplier/Customer Name', 'Transaction', 'Transaction Description', 'Accounted Amount', 'GROSS-AMOUNT', 'TIN']
+
+def _wht_norm(value):
+    import re, unicodedata
+    value = unicodedata.normalize('NFKD', str(value or '')).encode('ascii', 'ignore').decode().upper()
+    value = re.sub(r'[^A-Z0-9]+', ' ', value)
+    tokens = [t for t in value.split() if t not in {'LIMITED','LTD','COMPANY','CO','PLC','THE','AND'}]
+    return ' '.join(sorted(tokens))
+
+def _wht_score(left, right):
+    from difflib import SequenceMatcher
+    a, b = _wht_norm(left), _wht_norm(right)
+    if not a or not b: return 0.0
+    seq = SequenceMatcher(None, a, b).ratio()
+    at, bt = set(a.split()), set(b.split())
+    overlap = len(at & bt) / max(len(at | bt), 1)
+    return round(max(seq, overlap) * 100, 2)
+
+def _wht_ledger_type(sheet_name):
+    import re
+    raw = ' '.join(str(sheet_name or '').upper().replace('_',' ').replace('-',' ').split())
+    digits = re.search(r'(?<!\\d)(3303(?:0[1-9]|1[0-8]))(?!\\d)', raw)
+    if digits: return digits.group(1)
+    key = raw.replace('  ', ' ')
+    for candidate, label in WHT_NAMED_LEDGERS.items():
+        if key == candidate or key.replace(' ', '') == candidate.replace(' ', ''):
+            return label
+    return None
+
+def _wht_match(name):
+    candidates=[]
+    for supplier in SupplierTINMaster.query.all():
+        for field, value in [('Agency Name', supplier.agency_name), ('Proprietor Name', supplier.proprietor_name)]:
+            if value:
+                score=_wht_score(name, value)
+                if score >= 60:
+                    candidates.append((score, supplier.tin, value, field))
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    if not candidates: return None, None, None, None, 0, 'Unmatched'
+    best=candidates[0]
+    # Any near-equal candidate with a different TIN requires human review.
+    conflicting={c[1] for c in candidates if c[0] >= max(60, best[0]-3)}
+    if len(conflicting)>1:
+        return None, best[1], best[2], best[3], best[0], 'Second Review'
+    status='Auto-Matched' if best[0] >= 80 else ('Second Review' if best[0] >= 60 else 'Unmatched')
+    tin=best[1] if status=='Auto-Matched' else None
+    return tin, best[1], best[2], best[3], best[0], status
+
+@app.route('/wht-tin/template/<kind>')
+def wht_tin_template(kind):
+    if not _tax_required(): return redirect(url_for('home'))
+    wb=Workbook()
+    if kind == 'master':
+        ws=wb.active; ws.title='Supplier TIN Master'
+        ws.append(['TIN','Agency Name','Sole Proprietor Name'])
+    elif kind == 'ledgers':
+        wb.remove(wb.active)
+        names=[str(n) for n in range(330301,330319)] + list(WHT_NAMED_LEDGERS.values())
+        for name in names:
+            ws=wb.create_sheet(name[:31]); ws.append(WHT_LEDGER_HEADERS)
+    else:
+        abort(404)
+    for ws in wb.worksheets:
+        ws.freeze_panes='A2'; ws.auto_filter.ref=ws.dimensions
+        for cell in ws[1]: cell.font=Font(bold=True,color='FFFFFF'); cell.fill=PatternFill('solid',fgColor='17365D')
+        for col in ws.columns:
+            ws.column_dimensions[get_column_letter(col[0].column)].width=min(max(max(len(str(c.value or '')) for c in col)+2,14),32)
+    out=BytesIO(); wb.save(out); out.seek(0)
+    return send_file(out,mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',as_attachment=True,download_name=f'WHT_{kind}_template.xlsx')
+
+@app.route('/wht-tin')
+def wht_tin_home():
+    if not _tax_required(): return redirect(url_for('home'))
+    masters=SupplierTINMaster.query.order_by(SupplierTINMaster.agency_name.asc()).limit(500).all()
+    batches=WHTTINBatch.query.order_by(WHTTINBatch.imported_at.desc()).limit(50).all()
+    master_batches=SupplierTINImportBatch.query.order_by(SupplierTINImportBatch.imported_at.desc()).limit(30).all()
+    counts={s:WHTTINLedgerRow.query.filter_by(match_status=s).count() for s in ['Auto-Matched','Second Review','Unmatched','Manually Approved']}
+    return render_template('wht_tin.html', masters=masters, batches=batches, master_batches=master_batches, counts=counts)
+
+@app.route('/wht-tin/master/import', methods=['POST'])
+def wht_tin_master_import():
+    if not _tax_required(): return redirect(url_for('home'))
+    file=request.files.get('file')
+    if not file or not file.filename: flash('Choose the Supplier TIN Master Excel/CSV file.', 'warning'); return redirect(url_for('wht_tin_home'))
+    wb=None
+    try:
+        name=secure_filename(file.filename).lower()
+        if name.endswith('.csv'):
+            stream=io.StringIO(file.stream.read().decode('utf-8-sig'))
+            iterator=csv.reader(stream)
+            headers=next(iterator, None)
+        elif name.endswith(('.xlsx','.xlsm')):
+            wb=load_workbook(file, read_only=True, data_only=True)
+            ws=wb.active
+            iterator=ws.iter_rows(values_only=True)
+            headers=next(iterator, None)
+        else: raise ValueError('Only .xlsx or .csv files are supported.')
+        if not headers: raise ValueError('The master file is empty.')
+        headers=[' '.join(str(v or '').strip().lower().replace('_',' ').split()) for v in headers]
+        def col(*names):
+            for n in names:
+                if n in headers: return headers.index(n)
+            return None
+        ti=col('tin','supplier tin','taxpayer identification number'); ai=col('agency name','business name','supplier name'); pi=col('sole proprietor name','proprietor name','owner name')
+        if ti is None or ai is None: raise ValueError('Required columns: TIN and Agency Name/Business Name. Sole Proprietor Name is optional.')
+        # Prefetch existing records once rather than issuing a SELECT for every spreadsheet row.
+        existing_by_tin={m.tin:m for m in SupplierTINMaster.query.all()}
+        agency_to_tin={m.agency_name.strip().casefold():m.tin for m in existing_by_tin.values() if m.agency_name}
+        import_batch=SupplierTINImportBatch(filename=secure_filename(file.filename)[:255], imported_by=session.get('actor_name','Tax Compliance'))
+        db.session.add(import_batch); db.session.flush()
+        added=updated=processed=0
+        added_tins=[]
+        file_seen={}
+        for rn,row in enumerate(iterator, start=2):
+            tin=str(row[ti] or '').strip() if ti < len(row) else ''
+            agency=str(row[ai] or '').strip() if ai < len(row) else ''
+            proprietor=str(row[pi] or '').strip() if pi is not None and pi < len(row) else ''
+            if not tin and not agency: continue
+            if not tin or not agency: raise ValueError(f'Row {rn}: both TIN and Agency Name are required.')
+            if len(tin)>40: raise ValueError(f'Row {rn}: TIN is too long.')
+            file_tin=file_seen.get(agency.casefold())
+            if file_tin and file_tin!=tin: raise ValueError(f'Row {rn}: agency name appears with conflicting TINs in this file ({file_tin} and {tin}).')
+            file_seen[agency.casefold()]=tin
+            clash_tin=agency_to_tin.get(agency.casefold())
+            if clash_tin and clash_tin!=tin: raise ValueError(f'Row {rn}: agency name already belongs to TIN {clash_tin}; resolve the conflict before importing.')
+            obj=existing_by_tin.get(tin)
+            if obj:
+                old_name=(obj.agency_name or '').strip().casefold()
+                if old_name and old_name!=agency.casefold(): agency_to_tin.pop(old_name,None)
+                obj.agency_name=agency; obj.proprietor_name=proprietor or None; obj.updated_by=session.get('actor_name','Tax Compliance'); updated+=1
+            else:
+                obj=SupplierTINMaster(tin=tin, agency_name=agency, proprietor_name=proprietor or None, updated_by=session.get('actor_name','Tax Compliance'), created_import_batch_id=import_batch.id)
+                db.session.add(obj); existing_by_tin[tin]=obj; added_tins.append(tin); added+=1
+            agency_to_tin[agency.casefold()]=tin
+            processed+=1
+            # Bound ORM pending state for large files while retaining one transaction.
+            if processed % 500 == 0: db.session.flush()
+        import_batch.added_tins=__import__('json').dumps(added_tins); import_batch.updated_count=updated
+        db.session.commit()
+        flash(f'Supplier TIN Master updated: {added} new and {updated} updated record(s).', 'success')
+    except Exception as exc:
+        db.session.rollback(); flash(f'Master import failed: {exc}', 'danger')
+    finally:
+        if wb is not None: wb.close()
+    return redirect(url_for('wht_tin_home'))
+
+@app.route('/wht-tin/import', methods=['POST'])
+def wht_tin_import():
+    if not _tax_required(): return redirect(url_for('home'))
+    file=request.files.get('file')
+    if not file or not file.filename: flash('Choose the combined WHT ledger workbook.', 'warning'); return redirect(url_for('wht_tin_home'))
+    try:
+        if not secure_filename(file.filename).lower().endswith(('.xlsx','.xlsm')): raise ValueError('Combined ledger import must be an Excel .xlsx or .xlsm workbook.')
+        wb=load_workbook(file, read_only=True, data_only=True)
+        parsed=[]
+        for ws in wb.worksheets:
+            ledger_type=_wht_ledger_type(ws.title)
+            if not ledger_type: raise ValueError(f'Worksheet "{ws.title}" is not recognised. Use GL codes 330301–330318 or one of the five agreed ledger names.')
+            iterator=ws.iter_rows(values_only=True); header=next(iterator, None)
+            if not header: continue
+            headers=[' '.join(str(v or '').strip().lower().replace('_',' ').split()) for v in header]
+            aliases={'gl date':['gl date','date'],'natural account description':['natural account description','account description'],
+                'transaction number':['transaction number','transaction no'],'batch name':['batch name'],
+                'supplier/customer name':['supplier/customer name','supplier customer name','supplier name','customer name'],
+                'transaction':['transaction'],'transaction description':['transaction description','description'],
+                'accounted amount':['accounted amount'],'gross-amount':['gross-amount','gross amount'],'tin':['tin','supplier tin']}
+            positions={k:next((headers.index(a) for a in opts if a in headers),None) for k,opts in aliases.items()}
+            missing=[k for k,v in positions.items() if v is None]
+            if missing: raise ValueError(f'Worksheet "{ws.title}" is missing required columns: {", ".join(missing)}.')
+            for rownum, values in enumerate(iterator, start=2):
+                if not any(v not in (None,'') for v in values): continue
+                raw={h:(values[i] if i<len(values) else None) for h,i in positions.items() if i is not None}
+                supplier=str(raw.get('supplier/customer name') or '').strip()
+                tin,candidate,cname,source,score,status=_wht_match(supplier)
+                # Existing ledger TIN is retained only as source data; the matched TIN is a separate result.
+                parsed.append((ws.title,ledger_type,rownum,raw,supplier,tin,candidate,cname,source,score,status))
+                if len(parsed) > 100000: raise ValueError('Workbook exceeds the 100,000-row import limit. Split the reporting period into separate workbooks.')
+        wb.close()
+        if not parsed: raise ValueError('No ledger rows were found in the workbook.')
+        period=request.form.get('period','').strip()
+        if not period: raise ValueError('Select the WHT return reporting month.')
+        if period and (len(period)!=7 or period[4]!='-' or not period[:4].isdigit() or not period[5:].isdigit() or not 1<=int(period[5:])<=12): raise ValueError('Reporting period must be in YYYY-MM format.')
+        batch=WHTTINBatch(filename=secure_filename(file.filename)[:255], imported_by=session.get('actor_name','Tax Compliance'), row_count=len(parsed), period=period or None); db.session.add(batch); db.session.flush()
+        for sheet,ledger,rownum,raw,supplier,tin,candidate,cname,source,score,status in parsed:
+            db.session.add(WHTTINLedgerRow(batch_id=batch.id,sheet_name=sheet,ledger_type=ledger,row_number=rownum,
+                raw_data=__import__('json').dumps(raw, default=str),supplier_name=supplier,matched_tin=tin,candidate_tin=candidate,
+                candidate_name=cname,match_source=source,confidence=score,match_status=status))
+        db.session.commit(); flash(f'Imported {len(parsed)} ledger row(s) across {len(set(x[0] for x in parsed))} worksheet(s). Download the consolidated report or review exceptions below.', 'success')
+    except Exception as exc:
+        db.session.rollback(); flash(f'Ledger import failed: {exc}', 'danger')
+    return redirect(url_for('wht_tin_home'))
+
+@app.route('/wht-tin/master/add', methods=['POST'])
+def wht_tin_master_add():
+    if not _tax_required(): return redirect(url_for('home'))
+    tin=request.form.get('tin','').strip(); agency=request.form.get('agency_name','').strip(); proprietor=request.form.get('proprietor_name','').strip()
+    if not tin or not agency: flash('TIN and Agency Name are required.', 'warning')
+    elif len(tin)>40: flash('TIN is too long.', 'warning')
+    elif SupplierTINMaster.query.filter_by(tin=tin).first(): flash('This TIN already exists. Use the master import to update its details.', 'warning')
+    elif SupplierTINMaster.query.filter(func.lower(SupplierTINMaster.agency_name)==agency.lower()).first(): flash('This agency name is already mapped to another TIN.', 'warning')
+    else:
+        db.session.add(SupplierTINMaster(tin=tin,agency_name=agency,proprietor_name=proprietor or None,updated_by=session.get('actor_name','Tax Compliance'))); db.session.commit(); flash('Single TIN added successfully.', 'success')
+    return redirect(url_for('wht_tin_home'))
+
+@app.route('/wht-tin/master/batch/<int:batch_id>/delete', methods=['POST'])
+def wht_tin_master_batch_delete(batch_id):
+    if not _tax_required(): return redirect(url_for('home'))
+    batch=SupplierTINImportBatch.query.get_or_404(batch_id)
+    try:
+        added=__import__('json').loads(batch.added_tins or '[]')
+        for tin in added:
+            master=SupplierTINMaster.query.filter_by(tin=tin).first()
+            if master and master.created_import_batch_id==batch.id:
+                db.session.delete(master)
+        db.session.delete(batch); db.session.commit(); flash('TIN import batch deleted. Newly added records from this batch were removed; previously existing master records were preserved.', 'success')
+    except Exception as exc: db.session.rollback(); flash(f'Unable to delete TIN batch: {exc}', 'danger')
+    return redirect(url_for('wht_tin_home'))
+
+@app.route('/wht-tin/batch/<int:batch_id>/delete', methods=['POST'])
+def wht_tin_batch_delete(batch_id):
+    if not _tax_required(): return redirect(url_for('home'))
+    batch=WHTTINBatch.query.get_or_404(batch_id)
+    db.session.delete(batch); db.session.commit(); flash(f'Ledger upload {batch.filename} deleted, including its ledger rows.', 'success')
+    return redirect(url_for('wht_tin_home'))
+
+@app.route('/wht-tin/review/bulk', methods=['POST'])
+def wht_tin_review_bulk():
+    if not _tax_required(): return redirect(url_for('home'))
+    row_ids=request.form.getlist('row_id'); approved=0; errors=[]
+    for row_id in row_ids:
+        tin=request.form.get(f'tin_{row_id}','').strip()
+        row=WHTTINLedgerRow.query.get(row_id)
+        if not row: continue
+        master=SupplierTINMaster.query.filter_by(tin=tin).first()
+        if not master: errors.append(f'Row {row_id}: invalid TIN'); continue
+        row.reviewed_tin=tin; row.matched_tin=tin; row.match_status='Manually Approved'; row.reviewed_by=session.get('actor_name','Tax Compliance'); row.reviewed_at=datetime.utcnow(); approved+=1
+    db.session.commit()
+    flash(f'{approved} selected ledger row(s) approved.' + ((' Issues: '+ '; '.join(errors)) if errors else ''), 'success' if approved else 'warning')
+    return redirect(url_for('wht_tin_home'))
+
+@app.route('/wht-tin/batch/<int:batch_id>/report')
+def wht_tin_report(batch_id):
+    if not _tax_required(): return redirect(url_for('home'))
+    batch=WHTTINBatch.query.get_or_404(batch_id); rows=WHTTINLedgerRow.query.filter_by(batch_id=batch.id).order_by(WHTTINLedgerRow.sheet_name,WHTTINLedgerRow.row_number).all()
+    wb=Workbook(); summary=wb.active; summary.title='Summary'
+    summary.append(['WHT TIN MATCHING REPORT']); summary.append(['Source workbook',batch.filename]); summary.append(['Imported at',batch.imported_at.strftime('%Y-%m-%d %H:%M')]); summary.append(['Total rows',len(rows)])
+    summary.append(['Status','Count'])
+    for status in ['Auto-Matched','Manually Approved','Second Review','Unmatched']:
+        summary.append([status,sum(1 for r in rows if r.match_status==status)])
+    summary.append([]); summary.append(['Worksheet','Ledger','Rows'])
+    for sheet in sorted(set(r.sheet_name for r in rows)):
+        subset=[r for r in rows if r.sheet_name==sheet]; summary.append([sheet,subset[0].ledger_type,len(subset)])
+    bysheet={}
+    for r in rows: bysheet.setdefault(r.sheet_name,[]).append(r)
+    for sheet, subset in bysheet.items():
+        title=sheet[:31]; ws=wb.create_sheet(title)
+        ws.append(WHT_LEDGER_HEADERS+['Matched TIN','Match Status','Confidence %','Matched Against','Candidate TIN'])
+        for r in subset:
+            raw=__import__('json').loads(r.raw_data)
+            vals=[raw.get(h) for h in ['gl date','natural account description','transaction number','batch name','supplier/customer name','transaction','transaction description','accounted amount','gross-amount','tin']]
+            vals[9]=r.matched_tin or r.reviewed_tin or vals[9]
+            ws.append(vals+[r.matched_tin or r.reviewed_tin,r.match_status,float(r.confidence or 0),r.match_source,r.candidate_tin])
+    for status, title in [('Second Review','Second Review'),('Unmatched','Unmatched')]:
+        ws=wb.create_sheet(title); ws.append(['Ledger Sheet','Row','Supplier/Customer Name','Suggested Name','Candidate TIN','Confidence %','Reason/Status'])
+        for r in rows:
+            if r.match_status==status: ws.append([r.sheet_name,r.row_number,r.supplier_name,r.candidate_name,r.candidate_tin,float(r.confidence or 0), 'Conflicting TIN candidates or 60%–79% similarity' if status=='Second Review' else 'Below 60% similarity / no reliable match'])
+    ws=wb.create_sheet('Supplier TIN Master'); ws.append(['TIN','Agency Name','Sole Proprietor Name'])
+    for m in SupplierTINMaster.query.order_by(SupplierTINMaster.agency_name).all(): ws.append([m.tin,m.agency_name,m.proprietor_name])
+    for ws in wb.worksheets:
+        ws.freeze_panes='A2'; ws.auto_filter.ref=ws.dimensions
+        for cell in ws[1]: cell.font=Font(bold=True,color='FFFFFF'); cell.fill=PatternFill('solid',fgColor='17365D')
+        for col in ws.columns:
+            letter=get_column_letter(col[0].column); width=min(max(max(len(str(c.value or '')) for c in col)+2,12),42); ws.column_dimensions[letter].width=width
+        for row in ws.iter_rows():
+            for cell in row:
+                if isinstance(cell.value,str) and cell.value.startswith(('=','+','-','@')): cell.data_type='s'
+    out=BytesIO(); wb.save(out); out.seek(0)
+    return send_file(out,mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',as_attachment=True,download_name=f'WHT_TIN_Matching_Batch_{batch.id}.xlsx')
+
+@app.route('/wht-tin/review/<int:row_id>', methods=['POST'])
+def wht_tin_review(row_id):
+    if not _tax_required(): return redirect(url_for('home'))
+    row=WHTTINLedgerRow.query.get_or_404(row_id); tin=request.form.get('tin','').strip()
+    master=SupplierTINMaster.query.filter_by(tin=tin).first()
+    if not master: flash('Select a valid TIN from the Supplier TIN Master.', 'danger')
+    else:
+        row.reviewed_tin=tin; row.matched_tin=tin; row.match_status='Manually Approved'; row.reviewed_by=session.get('actor_name','Tax Compliance'); row.reviewed_at=datetime.utcnow(); db.session.commit(); flash('TIN match approved and saved.', 'success')
+    return redirect(url_for('wht_tin_home'))
 
 # Premium Register cancellation / endorsement tracking
 CANCEL_TRA_STATUSES = ["Not Submitted", "Pending", "Approved", "Rejected", "Not Applicable"]
@@ -1766,6 +3177,616 @@ def cancellation_tracker_template():
 
 
 # ---------------------------------------------------------------------------
+# EFD Invoice Request workflow (initiator-to-Tax-Compliance)
+EFD_REQUEST_MAX_BYTES = 15 * 1024 * 1024
+EFD_REQUEST_ALLOWED = {"doc", "docx"}
+
+def _efd_request_ref():
+    return f"EFD-{datetime.now():%Y}-{uuid.uuid4().hex[:8].upper()}"
+
+@app.route("/efd-requests/new", methods=["GET"])
+def efd_request_new():
+    if session.get("role") != "initiator":
+        return redirect(url_for("home"))
+    return render_template("efd_request_new.html")
+
+
+@app.route("/efd-requests/manual/new", methods=["GET", "POST"])
+def efd_request_manual_new():
+    if session.get("role") != "initiator":
+        return redirect(url_for("home"))
+    if request.method == "GET":
+        return render_template("efd_request_manual_new.html")
+
+    supplier_name = (request.form.get("supplier_name") or "").strip()
+    purpose = (request.form.get("purpose") or "").strip()
+    upload = request.files.get("invoice_file")
+    if not supplier_name or not purpose or not upload or not upload.filename:
+        flash("Enter the customer/insured name and purpose, and attach the manual Word invoice.", "warning")
+        return redirect(url_for("efd_request_manual_new"))
+
+    filename = secure_filename(upload.filename)
+    extension = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    file_data = upload.read(EFD_REQUEST_MAX_BYTES + 1)
+    if extension not in EFD_REQUEST_ALLOWED or len(file_data) > EFD_REQUEST_MAX_BYTES:
+        flash("Attach a Word invoice (.doc or .docx) not exceeding 15 MB.", "danger")
+        return redirect(url_for("efd_request_manual_new"))
+
+    email = _initiator_email()
+    item = EFDInvoiceRequest(
+        reference=_efd_request_ref(), requester_email=email,
+        requester_name=session.get("actor_name", email), supplier_name=supplier_name,
+        purpose=purpose, original_filename=filename, original_file_data=file_data,
+        status="Pending"
+    )
+    db.session.add(item)
+    db.session.flush()
+    db.session.add(EFDRequestAudit(request_id=item.id, reference=item.reference,
+        actor=email, action="Manual invoice request submitted",
+        comment=f"Uploaded file: {filename}"))
+    db.session.commit()
+
+    subject = f"New manual EFD invoice request: {item.reference}"
+    body = (f"A manual tax invoice has been submitted for Tax Compliance processing.\n\n"
+            f"Reference: {item.reference}\nCustomer/Insured: {item.supplier_name}\n"
+            f"Initiator: {item.requester_name} ({item.requester_email})\n"
+            f"Purpose: {item.purpose}\nUploaded invoice: {item.original_filename}\n\n"
+            "Please log in to CETTP Tax Compliance Workplace to review and process.")
+    ok, err = _central_send_email("efd_invoice_requests", "request_submitted", subject,
+        body, recipients=["faugusti@britam.co.tz"], reference_id=item.id)
+    flash("Manual invoice request submitted for Tax Compliance processing." +
+          (" Tax Compliance was notified." if ok else f" Email notification failed: {err}"),
+          "success" if ok else "warning")
+    return redirect(url_for("efd_request_my"))
+
+
+def _digital_invoice_payload(form):
+    fields = ["insured_name", "address", "customer_id", "vrn", "reference", "agent", "cover_type",
+              "debit_note", "description", "prepared_by", "manager_name"]
+    data = {key: (form.get(key) or "").strip() for key in fields}
+    # The preparer's identity must come from the authenticated CETTP account,
+    # not from a user-editable or potentially blank browser field.
+    data["prepared_by"] = (session.get("actor_name") or "").strip()
+    data["manager_date"] = datetime.now().strftime("%d/%m/%Y")
+    data["prepared_date"] = datetime.now().strftime("%d/%m/%Y")
+    data["vat_rate"] = (form.get("vat_rate") or "").strip()
+    try:
+        data["net_amount"] = Decimal((form.get("net_amount") or "").replace(",", "").strip())
+    except (InvalidOperation, AttributeError):
+        data["net_amount"] = None
+    required = ["insured_name", "address", "customer_id", "reference", "cover_type", "debit_note", "description", "manager_name", "prepared_by"]
+    missing = [key for key in required if not data.get(key)]
+    if missing or data["vat_rate"] not in ("0", "18") or data["net_amount"] is None or data["net_amount"] <= 0:
+        raise ValueError("Complete all mandatory fields, select VAT 0% or 18%, and enter a valid net premium amount.")
+    if len(data["description"]) > 300:
+        raise ValueError("Invoice description must not exceed 300 characters so the generated invoice remains on one page.")
+    data["vat_amount"] = (data["net_amount"] * Decimal(data["vat_rate"]) / Decimal("100")).quantize(Decimal("0.01"))
+    data["gross_amount"] = (data["net_amount"] + data["vat_amount"]).quantize(Decimal("0.01"))
+    return data
+
+
+def _money(value):
+    return f"{Decimal(value):,.2f}"
+
+
+def _build_digital_invoice_docx(data, invoice_ref=None):
+    from docx import Document
+    from docx.enum.text import WD_COLOR_INDEX
+    from pathlib import Path
+    template_path = Path(app.root_path) / "templates" / "digital_tax_invoice_template.docx"
+    doc = Document(str(template_path))
+    replacements = {
+        "(CETTP FILL THE INSURED NAME)": data["insured_name"],
+        "CETTP FILL ADDRESS": data["address"],
+        "CETTP FILL THE CUSTOMER ID": data["customer_id"],
+        "CETTP FILL THE VRN": data.get("vrn") or "—",
+        "(CETTP FILL IN A REFERENCE OF THE INVOICE)": data["reference"],
+        "CETTP FILL IN AGENT": data.get("agent") or "—",
+        "CETTP FILL IN COVER": data["cover_type"],
+        "(CETTP FILL IN DEBIT NOTE NUMBER)": data["debit_note"],
+        "(CETTP FILL IN MANAGER NAME)": data["manager_name"],
+        "Date Autodate is capture in by CETTP": data.get("prepared_date") or datetime.now().strftime("%d/%m/%Y"),
+        "Name of Person prepare": data["prepared_by"],
+        "CETTP": data["prepared_by"],
+        "CAPTURE DATE": data.get("manager_date") or datetime.now().strftime("%d/%m/%Y"),
+        "Fill in Details of the Invoice": data["description"],
+        "FILL AMOUNT – VAT INCLUSIVE": _money(data["gross_amount"]),
+    }
+    def replace_para(paragraph):
+        original = paragraph.text
+        changed = original
+        for old, new_value in replacements.items():
+            changed = changed.replace(old, str(new_value))
+        if changed != original:
+            if paragraph.runs:
+                paragraph.runs[0].text = changed
+                for run in paragraph.runs[1:]: run.text = ""
+            else: paragraph.add_run(changed)
+        for run in paragraph.runs:
+            run.font.highlight_color = None
+    for para in doc.paragraphs: replace_para(para)
+    # Normalize the invoice heading so legacy tab stops cannot split TAX and INVOICE.
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.shared import Pt
+    for para in doc.paragraphs:
+        normalized_heading = " ".join(para.text.upper().split())
+        if normalized_heading == "TAX INVOICE":
+            para.clear()
+            para.style = doc.styles["Normal"]
+            para.paragraph_format.tab_stops.clear_all()
+            para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            heading = para.add_run("TAX INVOICE")
+            heading.bold = True
+            heading.font.size = Pt(16)
+            para.paragraph_format.space_before = Pt(2)
+            para.paragraph_format.space_after = Pt(4)
+    for table in doc.tables:
+        for row in table.rows:
+            for cell in row.cells:
+                for para in cell.paragraphs: replace_para(para)
+    # Preserve BOTH premium calculation sections from the supplied Britam template.
+    # The 0% and 18% rows are alternative calculations, not duplicate rows to delete.
+    # Populate each row with its own VAT calculation while the selected VAT rate
+    # controls the Total Premium figure and the final invoice's applicable amount.
+    if doc.tables:
+        table = doc.tables[0]
+        if len(table.rows) >= 3:
+            net_amount = Decimal(str(data["net_amount"]))
+            selected_rate = Decimal(str(data["vat_rate"]))
+            # Both premium-detail blocks must reflect the VAT rate selected by the Initiator.
+            # The template intentionally repeats the same three-line calculation twice.
+            row_vat = (net_amount * selected_rate / Decimal("100")).quantize(Decimal("0.01"))
+            row_gross = net_amount + row_vat
+            for row_index in (1, 2):
+                amount_lines = (
+                    f"{_money(net_amount)}\n"
+                    f"{_money(row_vat)}\n"
+                    f"{_money(row_gross)}"
+                )
+                label_cell = table.rows[row_index].cells[0]
+                for label_para in label_cell.paragraphs:
+                    label_text = label_para.text
+                    updated_label = label_text.replace("VAT (0%)", f"VAT ({selected_rate}%)")
+                    updated_label = updated_label.replace("VAT (18%) TZS", f"VAT ({selected_rate}%)")
+                    updated_label = updated_label.replace("Gross Premium (TZS)", "Gross Premium")
+                    if updated_label != label_text:
+                        if label_para.runs:
+                            label_para.runs[0].text = updated_label
+                            for extra_run in label_para.runs[1:]:
+                                extra_run.text = ""
+                        else:
+                            label_para.add_run(updated_label)
+                cell = table.rows[row_index].cells[-1]
+                cell.text = amount_lines
+                from docx.enum.text import WD_ALIGN_PARAGRAPH
+                from docx.shared import RGBColor, Pt
+                for para in cell.paragraphs:
+                    para.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                    para.paragraph_format.space_before = Pt(0)
+                    para.paragraph_format.space_after = Pt(0)
+                    for run in para.runs:
+                        run.font.highlight_color = None
+                        run.font.color.rgb = RGBColor(0, 0, 0)
+                # Retain the template's original row labels and styling.
+            # The top Total Premium must agree with the VAT rate selected by the Initiator.
+            total_gross = net_amount + (net_amount * selected_rate / Decimal("100")).quantize(Decimal("0.01"))
+            total_cell = table.rows[0].cells[-1]
+            total_cell.text = _money(total_gross)
+            from docx.enum.text import WD_ALIGN_PARAGRAPH
+            from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
+            from docx.shared import RGBColor, Pt
+            # The template places the "Total Premium" label at the bottom of
+            # the left cell. Vertically align the amount to the same baseline,
+            # while keeping it right-aligned within the amount column.
+            total_cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.BOTTOM
+            for para in total_cell.paragraphs:
+                para.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                para.paragraph_format.space_before = Pt(0)
+                para.paragraph_format.space_after = Pt(0)
+                para.paragraph_format.line_spacing = 1.0
+                for run in para.runs:
+                    run.font.highlight_color = None
+                    run.font.color.rgb = RGBColor(0, 0, 0)
+    # Keep the generated invoice compact and on a single A4 page.
+    from docx.shared import Inches, Pt
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    for section in doc.sections:
+        section.top_margin = Inches(0.48)
+        section.bottom_margin = Inches(0.32)
+        section.left_margin = Inches(0.42)
+        section.right_margin = Inches(0.42)
+    # Remove empty body paragraphs (including the blank line between address and Customer ID).
+    for paragraph in list(doc.paragraphs):
+        has_drawing = bool(paragraph._p.xpath('.//w:drawing') or paragraph._p.xpath('.//w:pict'))
+        if not paragraph.text.strip() and not has_drawing:
+            paragraph._element.getparent().remove(paragraph._element)
+        else:
+            paragraph.paragraph_format.space_before = Pt(0)
+            paragraph.paragraph_format.space_after = Pt(0)
+            paragraph.paragraph_format.line_spacing = 1.0
+    for tbl in doc.tables:
+        for row in tbl.rows:
+            tr_pr = row._tr.get_or_add_trPr()
+            if tr_pr.find(qn('w:cantSplit')) is None:
+                tr_pr.append(OxmlElement('w:cantSplit'))
+            for cell in row.cells:
+                for para in cell.paragraphs:
+                    para.paragraph_format.space_before = Pt(0)
+                    para.paragraph_format.space_after = Pt(0)
+                    para.paragraph_format.line_spacing = 1.0
+    # Remove the unused empty trailing table in the supplied template; it can force a blank second page.
+    for tbl in list(doc.tables[1:]):
+        if not any(cell.text.strip() for row in tbl.rows for cell in row.cells) and not tbl._tbl.xpath('.//w:drawing'):
+            tbl._element.getparent().remove(tbl._element)
+    out = BytesIO(); doc.save(out); out.seek(0)
+    return out.getvalue()
+
+
+def _build_processed_digital_invoice_docx(original_data, verification_code, receipt_time):
+    """Embed TRA verification details and QR at the designated bottom of the invoice."""
+    from docx import Document
+    from docx.shared import Inches, Pt
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.text.paragraph import Paragraph
+    from docx.oxml import OxmlElement
+    from io import BytesIO
+    doc = Document(BytesIO(original_data))
+    verification_url = make_verification_url(verification_code, receipt_time)
+    qr_buffer = make_qr_image(verification_url)
+
+    # Clear any legacy EFD block from the bank-details cell; the QR belongs below the invoice.
+    if doc.tables and len(doc.tables[0].rows) >= 7:
+        footer_cell = doc.tables[0].rows[-1].cells[-1]
+        footer_cell.text = ""
+
+    # The supplied processed-invoice example marks the intended position immediately
+    # after "Exchange Rate =1", at the bottom of the tax invoice.
+    anchor = next((p for p in doc.paragraphs if "Exchange Rate" in p.text), None)
+    if anchor is None:
+        raise ValueError("The invoice template is missing the Exchange Rate footer anchor for EFD details.")
+
+    p_xml = OxmlElement("w:p")
+    anchor._p.addnext(p_xml)
+    efd_para = Paragraph(p_xml, anchor._parent)
+    efd_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    efd_para.paragraph_format.space_before = Pt(1)
+    efd_para.paragraph_format.space_after = Pt(0)
+    efd_para.paragraph_format.keep_together = True
+
+    title = efd_para.add_run("EFD DETAILS\n")
+    title.bold = True
+    title.font.size = Pt(7)
+    details = efd_para.add_run(f"Code: {verification_code}    Time: {receipt_time}\n")
+    details.font.size = Pt(6)
+    qr_buffer.seek(0)
+    efd_para.add_run().add_picture(qr_buffer, width=Inches(0.58))
+
+    for section in doc.sections:
+        section.top_margin = Inches(0.48)
+        section.bottom_margin = Inches(0.25)
+        section.left_margin = Inches(0.42)
+        section.right_margin = Inches(0.42)
+    out = BytesIO()
+    doc.save(out)
+    out.seek(0)
+    return out.getvalue(), verification_url
+
+
+@app.route("/efd-requests/digital/new", methods=["GET"])
+def efd_request_digital_form():
+    if session.get("role") != "initiator":
+        return redirect(url_for("home"))
+    return render_template("efd_request_digital_form.html", actor_name=session.get("actor_name", ""))
+
+
+@app.route("/efd-requests/digital/preview", methods=["POST"])
+def efd_request_digital_preview():
+    if session.get("role") != "initiator": abort(403)
+    try:
+        data = _digital_invoice_payload(request.form)
+    except ValueError as exc:
+        flash(str(exc), "warning")
+        return redirect(url_for("efd_request_new"))
+    import json, base64
+    session["digital_invoice_draft"] = {k: str(v) if isinstance(v, Decimal) else v for k, v in data.items()}
+    return render_template("digital_invoice_preview.html", data=data)
+
+
+@app.route("/efd-requests/digital/preview.docx")
+def efd_request_digital_preview_docx():
+    if session.get("role") != "initiator": abort(403)
+    import json
+    data = session.get("digital_invoice_draft")
+    if not data: abort(404)
+    for key in ("net_amount", "vat_amount", "gross_amount"): data[key] = Decimal(data[key])
+    return send_file(BytesIO(_build_digital_invoice_docx(data)), as_attachment=True,
+                     download_name="Digital_Tax_Invoice_Preview.docx",
+                     mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+
+
+@app.route("/efd-requests/digital/submit", methods=["POST"])
+def efd_request_digital_submit():
+    if session.get("role") != "initiator": abort(403)
+    import json
+    data = session.get("digital_invoice_draft")
+    if not data: abort(400)
+    for key in ("net_amount", "vat_amount", "gross_amount"): data[key] = Decimal(data[key])
+    generated = _build_digital_invoice_docx(data)
+    email = _initiator_email()
+    item = EFDInvoiceRequest(reference=_efd_request_ref(), requester_email=email,
+        requester_name=session.get("actor_name", email), supplier_name=data["insured_name"],
+        purpose=data["description"], original_filename="Digital_Tax_Invoice.docx",
+        original_file_data=generated, status="Draft")
+    db.session.add(item); db.session.flush()
+    db.session.add(DigitalTaxInvoice(request_id=item.id, invoice_data=json.dumps({k: str(v) if isinstance(v, Decimal) else v for k,v in data.items()}), vat_rate=data["vat_rate"]))
+    db.session.commit()
+    session.pop("digital_invoice_draft", None)
+    return redirect(url_for("efd_request_digital_confirm", request_id=item.id))
+
+
+@app.route("/efd-requests/<int:request_id>/digital-confirm", methods=["GET", "POST"])
+def efd_request_digital_confirm(request_id):
+    if session.get("role") not in ("initiator", "tax", "admin"): abort(403)
+    item = EFDInvoiceRequest.query.get_or_404(request_id)
+    if session.get("role") == "initiator" and item.requester_email != _initiator_email(): abort(403)
+    invoice = DigitalTaxInvoice.query.filter_by(request_id=item.id).first_or_404()
+    import json
+    data = json.loads(invoice.invoice_data)
+    if request.method == "POST":
+        if session.get("role") != "initiator" or item.status != "Draft": abort(403)
+        item.status = "Pending"; item.updated_at = datetime.utcnow()
+        db.session.add(EFDRequestAudit(request_id=item.id, reference=item.reference, actor=_initiator_email(), action="Digital invoice confirmed and submitted", comment=f"VAT rate: {invoice.vat_rate}%"))
+        db.session.commit()
+        subject = f"New digital tax invoice request: {item.reference}"
+        body = f"A digital tax invoice is awaiting Tax Compliance processing.\n\nReference: {item.reference}\nInsured: {item.supplier_name}\nVAT rate: {invoice.vat_rate}%\nRequester: {item.requester_email}\n\nPlease log in to CETTP Tax Compliance Workplace."
+        ok, err = _central_send_email("efd_invoice_requests", "request_submitted", subject, body, recipients=["faugusti@britam.co.tz"], reference_id=item.id)
+        flash("Digital invoice submitted for Tax Compliance processing." + (" Tax Compliance was notified." if ok else f" Email notification failed: {err}"), "success" if ok else "warning")
+        return redirect(url_for("efd_request_my"))
+    return render_template("digital_invoice_confirm.html", item=item, data=data, vat_rate=invoice.vat_rate)
+
+@app.route("/efd-requests/my")
+def efd_request_my():
+    if session.get("role") != "initiator": return redirect(url_for("home"))
+    rows=EFDInvoiceRequest.query.filter_by(requester_email=_initiator_email()).order_by(EFDInvoiceRequest.created_at.desc()).all()
+    return render_template("efd_request_my.html", requests=rows)
+
+@app.route("/efd-requests/workplace")
+def efd_request_workplace():
+    if session.get("role") not in ("tax", "admin"): return redirect(url_for("home"))
+    rows=EFDInvoiceRequest.query.filter(EFDInvoiceRequest.status.notin_(["Deleted", "Draft"])).order_by(EFDInvoiceRequest.created_at.desc()).all()
+    return render_template("efd_request_workplace.html", requests=rows)
+
+@app.route("/efd-requests/<int:request_id>")
+def efd_request_detail(request_id):
+    if session.get("role") not in ("tax", "admin", "initiator"): return redirect(url_for("home"))
+    item=EFDInvoiceRequest.query.get_or_404(request_id)
+    if session.get("role") == "initiator" and item.requester_email != _initiator_email(): abort(403)
+    preview=[]
+    try:
+        from docx import Document
+        doc=Document(BytesIO(item.original_file_data))
+        preview.extend(p.text for p in doc.paragraphs if p.text.strip())
+        for table in doc.tables:
+            for row in table.rows:
+                preview.append(" | ".join(cell.text.strip() for cell in row.cells))
+    except Exception:
+        preview=["Inline preview unavailable for this Word format; use the open/view link."]
+    digital_invoice = DigitalTaxInvoice.query.filter_by(request_id=item.id).first()
+    return render_template("efd_request_detail.html", item=item, original_preview=preview, digital_invoice=digital_invoice)
+
+@app.route("/efd-requests/<int:request_id>/return", methods=["POST"])
+def efd_request_return(request_id):
+    if session.get("role") not in ("tax", "admin"): abort(403)
+    item = EFDInvoiceRequest.query.get_or_404(request_id)
+    if item.status in ("Completed", "Rejected", "Deleted"):
+        flash("This request cannot be returned in its current status.", "warning")
+        return redirect(url_for("efd_request_detail", request_id=item.id))
+    comment = request.form.get("comment", "").strip()
+    if not comment:
+        flash("A return comment is required.", "warning")
+        return redirect(url_for("efd_request_detail", request_id=item.id))
+    item.status = "Returned for Amendment"
+    item.tax_notes = comment
+    item.updated_at = datetime.utcnow()
+    db.session.add(EFDRequestAudit(request_id=item.id, reference=item.reference, actor=session.get("actor_name", "Tax Compliance"), action="Returned for amendment", comment=comment))
+    db.session.commit()
+    subject = f"EFD request returned for amendment: {item.reference}"
+    body = f"Your EFD invoice request was returned for amendment.\n\nRequest: {item.reference}\nCustomer: {item.supplier_name}\nComment from Tax Compliance: {comment}\n\nPlease log in to CETTP, amend the request and resubmit it."
+    ok, err = _central_send_email("efd_invoice_requests", "request_returned", subject, body, recipients=[item.requester_email], reference_id=item.id)
+    flash("Request returned to initiator for amendment." + (" Notification email sent." if ok else f" Email notification failed: {err}"), "success" if ok else "warning")
+    return redirect(url_for("efd_request_detail", request_id=item.id))
+
+@app.route("/efd-requests/<int:request_id>/reject", methods=["POST"])
+def efd_request_reject(request_id):
+    if session.get("role") not in ("tax", "admin"): abort(403)
+    item = EFDInvoiceRequest.query.get_or_404(request_id)
+    if item.status in ("Completed", "Rejected", "Deleted"):
+        flash("This request cannot be rejected in its current status.", "warning")
+        return redirect(url_for("efd_request_detail", request_id=item.id))
+    comment = request.form.get("comment", "").strip()
+    if not comment:
+        flash("A rejection comment is required.", "warning")
+        return redirect(url_for("efd_request_detail", request_id=item.id))
+    item.status = "Rejected"
+    item.tax_notes = comment
+    item.updated_at = datetime.utcnow()
+    db.session.add(EFDRequestAudit(request_id=item.id, reference=item.reference, actor=session.get("actor_name", "Tax Compliance"), action="Rejected", comment=comment))
+    db.session.commit()
+    subject = f"EFD request rejected: {item.reference}"
+    body = f"Your EFD invoice request has been rejected.\n\nRequest: {item.reference}\nCustomer: {item.supplier_name}\nReason: {comment}\n\nIf this request is still required, please submit a new request with the correct information."
+    ok, err = _central_send_email("efd_invoice_requests", "request_rejected", subject, body, recipients=[item.requester_email], reference_id=item.id)
+    flash("Request rejected." + (" Notification email sent." if ok else f" Email notification failed: {err}"), "success" if ok else "warning")
+    return redirect(url_for("efd_request_detail", request_id=item.id))
+
+@app.route("/efd-requests/<int:request_id>/delete", methods=["POST"])
+def efd_request_delete(request_id):
+    # Tax Compliance and Admin may permanently purge a request, including
+    # completed requests. Initiators are denied server-side regardless of UI.
+    if session.get("role") not in ("tax", "admin"):
+        abort(403)
+    item = EFDInvoiceRequest.query.get_or_404(request_id)
+    request_ref = item.reference
+    request_pk = item.id
+    try:
+        # Remove all application-level records directly tied to this request.
+        EFDRequestAudit.query.filter_by(request_id=request_pk).delete(synchronize_session=False)
+        PortalEmailLog.query.filter_by(module="efd_invoice_requests", reference_id=request_pk).delete(synchronize_session=False)
+        DigitalTaxInvoice.query.filter_by(request_id=request_pk).delete(synchronize_session=False)
+        # Original and processed invoice attachments are binary columns on the
+        # request itself; deleting the row removes both in the same transaction.
+        db.session.delete(item)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        raise
+    flash(f"Request {request_ref} and its EFD portal records were permanently deleted.", "success")
+    return redirect(url_for("efd_request_workplace"))
+
+@app.route("/efd-requests/<int:request_id>/amend", methods=["POST"])
+def efd_request_amend(request_id):
+    if session.get("role") != "initiator": abort(403)
+    item = EFDInvoiceRequest.query.get_or_404(request_id)
+    if item.requester_email != _initiator_email(): abort(403)
+    if item.status != "Returned for Amendment":
+        flash("Only requests returned for amendment can be edited and resubmitted.", "warning")
+        return redirect(url_for("efd_request_detail", request_id=item.id))
+    customer = request.form.get("customer_name", "").strip()
+    upload = request.files.get("invoice_file")
+    if not customer:
+        flash("Customer name is required.", "warning")
+        return redirect(url_for("efd_request_detail", request_id=item.id))
+    replacement_data = None
+    replacement_name = None
+    if upload and upload.filename:
+        replacement_name = secure_filename(upload.filename)
+        ext = replacement_name.rsplit(".", 1)[-1].lower() if "." in replacement_name else ""
+        replacement_data = upload.read(EFD_REQUEST_MAX_BYTES + 1)
+        if ext not in EFD_REQUEST_ALLOWED or len(replacement_data) > EFD_REQUEST_MAX_BYTES:
+            flash("Attach a Word document (.doc or .docx) up to 15 MB.", "danger")
+            return redirect(url_for("efd_request_detail", request_id=item.id))
+    old_status = item.status
+    item.supplier_name = customer
+    if replacement_data is not None:
+        item.original_filename = replacement_name
+        item.original_file_data = replacement_data
+    item.status = "Pending"
+    item.tax_notes = None
+    item.updated_at = datetime.utcnow()
+    db.session.add(EFDRequestAudit(request_id=item.id, reference=item.reference, actor=_initiator_email(), action="Amended and resubmitted", comment=f"Prior status: {old_status}; attachment replaced: {'yes' if replacement_data is not None else 'no'}"))
+    db.session.commit()
+    subject = f"EFD request resubmitted: {item.reference}"
+    body = f"An amended EFD invoice request has been resubmitted for review.\n\nRequest: {item.reference}\nCustomer: {item.supplier_name}\nInitiator: {item.requester_email}\n\nPlease log in to CETTP Tax Compliance Workplace to review."
+    ok, err = _central_send_email("efd_invoice_requests", "request_resubmitted", subject, body, recipients=["faugusti@britam.co.tz"], reference_id=item.id)
+    flash("Request amended and resubmitted." + (" Tax Compliance was notified." if ok else f" Notification email failed: {err}"), "success" if ok else "warning")
+    return redirect(url_for("efd_request_my"))
+
+@app.route("/efd-requests/<int:request_id>/original")
+def efd_request_original(request_id):
+    if session.get("role") not in ("tax", "admin", "initiator"): abort(403)
+    item=EFDInvoiceRequest.query.get_or_404(request_id)
+    if session.get("role") == "initiator" and item.requester_email != _initiator_email(): abort(403)
+    return send_file(BytesIO(item.original_file_data), download_name=item.original_filename, as_attachment=False)
+
+@app.route("/efd-requests/<int:request_id>/processed")
+def efd_request_processed(request_id):
+    if session.get("role") not in ("tax", "admin", "initiator"): abort(403)
+    item=EFDInvoiceRequest.query.get_or_404(request_id)
+    if session.get("role") == "initiator" and item.requester_email != _initiator_email(): abort(403)
+    if not item.processed_file_data: abort(404)
+    return send_file(BytesIO(item.processed_file_data), download_name=item.processed_filename or "processed_invoice.docx", as_attachment=True)
+
+@app.route("/efd-requests/<int:request_id>/process", methods=["POST"])
+def efd_request_process(request_id):
+    if session.get("role") not in ("tax", "admin"): abort(403)
+    item=EFDInvoiceRequest.query.get_or_404(request_id)
+    code=(request.form.get("verification_code", "") or "").strip()
+    raw_receipt=(request.form.get("receipt_time", "") or "").strip()
+    digital_invoice = DigitalTaxInvoice.query.filter_by(request_id=item.id).first()
+    processed=request.files.get("processed_file")
+
+    if not code or not raw_receipt:
+        flash("Enter the TRA verification code and receipt time.", "warning")
+        return redirect(url_for("efd_request_detail", request_id=item.id))
+    try:
+        receipt = normalize_time(raw_receipt)
+    except ValueError as exc:
+        flash(str(exc), "warning")
+        return redirect(url_for("efd_request_detail", request_id=item.id))
+
+    if digital_invoice:
+        # Digital invoices already exist in CETTP; generate the final Word document and QR internally.
+        try:
+            data, verification_url = _build_processed_digital_invoice_docx(
+                item.original_file_data, code, receipt)
+        except Exception as exc:
+            app.logger.exception("Unable to generate processed digital invoice %s", item.reference)
+            flash(f"Could not generate the processed digital invoice: {exc}", "danger")
+            return redirect(url_for("efd_request_detail", request_id=item.id))
+        fname = f"{item.reference}_Processed_Tax_Invoice.docx"
+        item.processed_filename = fname
+        item.processed_file_data = data
+        action_comment = f"Digital invoice processed internally; receipt time {receipt}; verification URL {verification_url}"
+    else:
+        # Manual invoice requests retain the existing processed-document upload process.
+        if not processed or not processed.filename:
+            flash("Upload the processed Word invoice for this manual request.", "warning")
+            return redirect(url_for("efd_request_detail", request_id=item.id))
+        fname=secure_filename(processed.filename); ext=fname.rsplit(".",1)[-1].lower() if "." in fname else ""
+        data=processed.read(EFD_REQUEST_MAX_BYTES+1)
+        if ext not in EFD_REQUEST_ALLOWED or len(data)>EFD_REQUEST_MAX_BYTES:
+            flash("Processed invoice must be a Word file up to 15 MB.", "danger")
+            return redirect(url_for("efd_request_detail", request_id=item.id))
+        item.processed_filename=fname
+        item.processed_file_data=data
+        action_comment = f"Manual invoice processed; processed document uploaded; receipt time {receipt}"
+
+    item.verification_code=code
+    item.receipt_time=receipt
+    item.status="Completed"
+    item.updated_at=datetime.utcnow()
+    db.session.add(EFDRequestAudit(request_id=item.id, reference=item.reference,
+        actor=session.get("actor_name", "Tax Compliance"), action="Invoice processed", comment=action_comment))
+    db.session.commit()
+    subject=f"Your EFD invoice request has been processed: {item.reference}"
+    body=(f"Your EFD invoice request has been processed and is ready for download in CETTP.\n\n"
+          f"Request: {item.reference}\nSupplier: {item.supplier_name}\n"
+          f"Verification code: {code}\nReceipt time: {receipt}\n\n"
+          "Log in to the Initiator Portal and open your request to download the final Word invoice with its QR code.")
+    email_ok, email_error = _central_send_email("efd_invoice_requests", "request_processed", subject, body,
+        recipients=[item.requester_email], reference_id=item.id)
+    if email_ok:
+        flash("Request completed. The final Word invoice and QR code were generated in CETTP, and the initiator was notified.", "success")
+    else:
+        flash(f"Invoice generated and saved, BUT notification to {item.requester_email} failed: {email_error}", "danger")
+    return redirect(url_for("efd_request_detail", request_id=item.id))
+
+@app.route("/efd-requests/<int:request_id>/retry-email", methods=["POST"])
+def efd_request_retry_email(request_id):
+    if session.get("role") not in ("tax", "admin"):
+        abort(403)
+    item = EFDInvoiceRequest.query.get_or_404(request_id)
+    if item.processed_file_data:
+        subject = f"Your EFD invoice request has been processed: {item.reference}"
+        body = (f"Your EFD invoice request has been processed and is ready for download in CETTP.\\n\\n"
+                f"Request: {item.reference}\\nCustomer: {item.supplier_name}\\n"
+                f"Log in to the Initiator Portal and open your request to download the processed invoice.")
+        event_key = "request_processed_retry"
+        recipients = [item.requester_email]
+    else:
+        subject = f"New EFD invoice request: {item.reference}"
+        body = (f"A new EFD invoice request is awaiting Tax Compliance review.\\n\\n"
+                f"Request: {item.reference}\\nCustomer: {item.supplier_name}\\n"
+                f"Requester: {item.requester_email}\\nOpen the CETTP Tax Compliance Workplace.")
+        event_key = "request_submitted_retry"
+        recipients = ["faugusti@britam.co.tz"]
+    ok, error = _central_send_email("efd_invoice_requests", event_key, subject, body,
+        recipients=recipients, reference_id=item.id)
+    flash("Completion email sent successfully." if ok else f"Email retry failed: {error}",
+          "success" if ok else "danger")
+    return redirect(url_for("efd_request_detail", request_id=item.id))
+
+
 # Tax Compliance Calendar & Monitoring
 # ---------------------------------------------------------------------------
 TAX_DEADLINE_STATUSES = ["Upcoming", "In Progress", "Pending Review", "Filed - Payment Pending", "Completed", "Not Applicable"]
@@ -1827,7 +3848,7 @@ def _ensure_recurring_tax_deadlines():
 
 
 def _tax_calendar_required():
-    if session.get("role") != "tax":
+    if session.get("role") not in ("tax", "admin"):
         return False
     return True
 
@@ -2629,6 +4650,26 @@ def tax_vat_control_upload():
         return redirect(url_for("tax_vat_control"))
 
 
+@app.route("/tax-vat-control/upload/<int:upload_id>/delete", methods=["POST"])
+def tax_vat_control_delete_upload(upload_id):
+    if not _tax_required():
+        return redirect(url_for("home"))
+    upload = VatLedgerUpload.query.get_or_404(upload_id)
+    # Explicitly remove only rows belonging to this imported workbook; VAT returns and manual movements are retained.
+    entry_count = VatLedgerEntry.query.filter_by(upload_id=upload.id).count()
+    balance_count = VatLedgerPeriodBalance.query.filter_by(upload_id=upload.id).count()
+    filename = upload.filename
+    db.session.add(VatAuditLog(actor=_vat_actor_name(), action="VAT ERP upload deleted", record_type="upload", record_id=upload.id,
+        details=f"Deleted upload {filename}; {entry_count} transaction rows and {balance_count} monthly balances removed."))
+    VatLedgerEntry.query.filter_by(upload_id=upload.id).delete(synchronize_session=False)
+    VatLedgerPeriodBalance.query.filter_by(upload_id=upload.id).delete(synchronize_session=False)
+    db.session.delete(upload)
+    db.session.commit()
+    flash(f"VAT ERP import batch #{upload_id} ({filename}) deleted, including its imported ledger rows and monthly balances. Manual movements and TRA return records were preserved.", "success")
+    return redirect(url_for("tax_vat_control"))
+
+
+
 @app.route("/tax-vat-control/entry/<int:entry_id>/classify", methods=["POST"])
 def tax_vat_control_classify(entry_id):
     if not _tax_required(): return redirect(url_for("home"))
@@ -2818,12 +4859,467 @@ def tax_vat_control_export():
 
 @app.route("/health")
 def health():
-    return jsonify(status="ok", application="CETTP Tax Compliance & Cancellation Tracking Portal", version="3.3.2-email-logs-auto-migration")
+    return jsonify(status="ok", application="CETTP Tax Compliance & Cancellation Tracking Portal", version="3.9.0-unified-login-bank-reconciliation")
+
+
+
+# ---------------------------------------------------------------------------
+# V3.9.0 — Bank Reconciliation (additive schema only)
+# ---------------------------------------------------------------------------
+from sqlalchemy import Numeric, ForeignKey, UniqueConstraint
+from sqlalchemy.orm import relationship
+from werkzeug.utils import secure_filename
+from datetime import date as _date
+from decimal import Decimal as _Decimal
+from difflib import SequenceMatcher
+from collections import defaultdict
+
+class BankReconAccount(db.Model):
+    __tablename__ = "bank_recon_accounts"
+    id = db.Column(db.Integer, primary_key=True)
+    account_code = db.Column(db.String(40), unique=True, nullable=False, index=True)
+    account_number = db.Column(db.String(80), nullable=False, index=True)
+    account_name = db.Column(db.String(180), nullable=False)
+    responsible_officer = db.Column(db.String(160), nullable=False, default="Filbert")
+    bank_name = db.Column(db.String(120))
+    gl_account_code = db.Column(db.String(80))
+    active = db.Column(db.Boolean, nullable=False, default=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+class BankReconPeriod(db.Model):
+    __tablename__ = "bank_recon_periods"
+    id = db.Column(db.Integer, primary_key=True)
+    account_id = db.Column(db.Integer, ForeignKey("bank_recon_accounts.id"), nullable=False, index=True)
+    period = db.Column(db.String(7), nullable=False, index=True)
+    status = db.Column(db.String(40), nullable=False, default="Not Started")
+    date_tolerance = db.Column(db.Integer, nullable=False, default=3)
+    bank_opening = db.Column(Numeric(18,2), nullable=True)
+    bank_closing = db.Column(Numeric(18,2), nullable=True)
+    book_opening = db.Column(Numeric(18,2), nullable=True)
+    book_closing = db.Column(Numeric(18,2), nullable=True)
+    prepared_by = db.Column(db.String(160))
+    reviewed_by = db.Column(db.String(160))
+    approved_by = db.Column(db.String(160))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    __table_args__ = (UniqueConstraint("account_id", "period", name="uq_bank_recon_account_period"),)
+
+class BankReconBatch(db.Model):
+    __tablename__ = "bank_recon_batches"
+    id = db.Column(db.Integer, primary_key=True)
+    period_id = db.Column(db.Integer, ForeignKey("bank_recon_periods.id"), nullable=False, index=True)
+    source_type = db.Column(db.String(30), nullable=False) # BANK / GL / CASHBOOK
+    filename = db.Column(db.String(255), nullable=False)
+    uploaded_by = db.Column(db.String(160))
+    uploaded_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    row_count = db.Column(db.Integer, nullable=False, default=0)
+
+class BankReconTransaction(db.Model):
+    __tablename__ = "bank_recon_transactions"
+    id = db.Column(db.Integer, primary_key=True)
+    period_id = db.Column(db.Integer, ForeignKey("bank_recon_periods.id"), nullable=False, index=True)
+    batch_id = db.Column(db.Integer, ForeignKey("bank_recon_batches.id"), nullable=False, index=True)
+    source_type = db.Column(db.String(20), nullable=False)
+    transaction_date = db.Column(db.Date, nullable=False, index=True)
+    value_date = db.Column(db.Date)
+    reference = db.Column(db.String(180))
+    normalized_reference = db.Column(db.String(180), index=True)
+    description = db.Column(db.String(1000))
+    debit = db.Column(Numeric(18,2), nullable=False, default=0)
+    credit = db.Column(Numeric(18,2), nullable=False, default=0)
+    amount = db.Column(Numeric(18,2), nullable=False)
+    running_balance = db.Column(Numeric(18,2))
+    currency = db.Column(db.String(10), default="TZS")
+    match_status = db.Column(db.String(30), nullable=False, default="Unmatched")
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+class BankReconMatch(db.Model):
+    __tablename__ = "bank_recon_matches"
+    id = db.Column(db.Integer, primary_key=True)
+    period_id = db.Column(db.Integer, ForeignKey("bank_recon_periods.id"), nullable=False, index=True)
+    match_type = db.Column(db.String(30), nullable=False, default="one-to-one")
+    method = db.Column(db.String(80), nullable=False)
+    confidence = db.Column(db.String(30), nullable=False)
+    amount = db.Column(Numeric(18,2), nullable=False)
+    created_by = db.Column(db.String(160))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+class BankReconMatchItem(db.Model):
+    __tablename__ = "bank_recon_match_items"
+    id = db.Column(db.Integer, primary_key=True)
+    match_id = db.Column(db.Integer, ForeignKey("bank_recon_matches.id"), nullable=False, index=True)
+    transaction_id = db.Column(db.Integer, ForeignKey("bank_recon_transactions.id"), nullable=False, unique=True, index=True)
+
+class BankReconException(db.Model):
+    __tablename__ = "bank_recon_exceptions"
+    id = db.Column(db.Integer, primary_key=True)
+    period_id = db.Column(db.Integer, ForeignKey("bank_recon_periods.id"), nullable=False, index=True)
+    transaction_id = db.Column(db.Integer, ForeignKey("bank_recon_transactions.id"), nullable=True, index=True)
+    category = db.Column(db.String(80), nullable=False, default="Unidentified Transactions")
+    explanation = db.Column(db.Text)
+    responsible_officer = db.Column(db.String(160))
+    expected_resolution_date = db.Column(db.Date)
+    status = db.Column(db.String(30), nullable=False, default="Open")
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+class BankReconApproval(db.Model):
+    __tablename__ = "bank_recon_approvals"
+    id = db.Column(db.Integer, primary_key=True)
+    period_id = db.Column(db.Integer, ForeignKey("bank_recon_periods.id"), nullable=False, index=True)
+    action = db.Column(db.String(30), nullable=False)
+    comments = db.Column(db.Text)
+    actor = db.Column(db.String(160))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+class BankReconAuditLog(db.Model):
+    __tablename__ = "bank_recon_audit_logs"
+    id = db.Column(db.Integer, primary_key=True)
+    period_id = db.Column(db.Integer, ForeignKey("bank_recon_periods.id"), nullable=True, index=True)
+    action = db.Column(db.String(100), nullable=False)
+    details = db.Column(db.Text)
+    actor = db.Column(db.String(160))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+BANK_RECON_SEED = [
+    ("108505487100","108505487100","STANDARD CHARTERED BANK (MAIN)","Filbert"),
+    ("007008-AIRTEL","007008","EAZY BIMA AIRTEL","Filbert"),
+    ("007008-VODACOM","007008","EAZY BIMA VODACOM","Filbert"),
+    ("007008-YAS","007008","EAZY BIMA TIGO (YAS)","Filbert"),
+    ("007008-HALOTEL","007008","EAZYBIMA HALOTEL","Filbert"),
+    ("921417","921417","VODABIMA","Filbert"),
+    ("60306065","60306065","SELCOM AC","Filbert"),
+    ("052339200009","052339200009","BOA BANK","Filbert"),
+]
+BANK_RECON_EXCEPTION_CATEGORIES = [
+    "Deposits in Transit","Outstanding Cheques","Bank Charges","Direct Bank Credits",
+    "Direct Bank Debits","Interest Income","Returned Cheques","Bank Errors",
+    "GL / Cashbook Errors","Unidentified Transactions","Other Timing Differences"
+]
+
+def _bank_recon_access():
+    if session.get("role") not in ("tax", "admin") and not session.get("is_admin"):
+        abort(403)
+
+def _bank_recon_admin():
+    _bank_recon_access()
+    if not session.get("is_admin"):
+        abort(403)
+
+def _bank_recon_audit(period_id, action, details=""):
+    db.session.add(BankReconAuditLog(period_id=period_id, action=action,
+        details=(details or "")[:4000], actor=session.get("actor_name","Unknown")))
+
+def _bank_recon_normalize_ref(value):
+    return re.sub(r"[^A-Z0-9]", "", (value or "").strip().upper())
+
+def _bank_recon_parse_date(value):
+    if isinstance(value, datetime): return value.date()
+    if isinstance(value, _date): return value
+    if value is None or str(value).strip()=="": raise ValueError("Transaction date is required")
+    s=str(value).strip()
+    for fmt in ("%Y-%m-%d","%d/%m/%Y","%d-%m-%Y","%m/%d/%Y","%d.%m.%Y"):
+        try: return datetime.strptime(s[:10],fmt).date()
+        except ValueError: pass
+    try: return datetime.fromisoformat(s).date()
+    except Exception: raise ValueError(f"Invalid date: {s}")
+
+def _bank_recon_money(value):
+    if value is None or str(value).strip()=="": return _Decimal("0.00")
+    s=str(value).strip().replace(",","").replace("TZS","").replace(" ","")
+    if s.startswith("(") and s.endswith(")"): s="-"+s[1:-1]
+    return _Decimal(s).quantize(_Decimal("0.01"))
+
+def _bank_recon_period(account_id, period):
+    obj=BankReconPeriod.query.filter_by(account_id=account_id,period=period).first()
+    if not obj:
+        obj=BankReconPeriod(account_id=account_id,period=period,prepared_by=session.get("actor_name"))
+        db.session.add(obj); db.session.flush()
+    return obj
+
+def _bank_recon_read_file(file_storage):
+    filename=secure_filename(file_storage.filename or "")
+    ext=filename.rsplit(".",1)[-1].lower() if "." in filename else ""
+    raw=file_storage.read()
+    if ext=="csv":
+        import io
+        textdata=raw.decode("utf-8-sig")
+        return list(csv.DictReader(io.StringIO(textdata)))
+    if ext=="xlsx":
+        wb=load_workbook(BytesIO(raw),read_only=True,data_only=True)
+        ws=wb.active
+        rows=list(ws.iter_rows(values_only=True))
+        if not rows: return []
+        headers=[str(v or "").strip() for v in rows[0]]
+        return [dict(zip(headers,row)) for row in rows[1:] if any(v is not None for v in row)]
+    raise ValueError("Only .xlsx and .csv files are supported.")
+
+def _bank_recon_pick(row, aliases):
+    lowered={str(k).strip().lower():v for k,v in row.items()}
+    for alias in aliases:
+        if alias.lower() in lowered: return lowered[alias.lower()]
+    return None
+
+def _bank_recon_import_rows(period, source_type, filename, rows):
+    aliases={
+      "date":["Transaction Date","Date","GL Date","Accounting Date","Posting Date"],
+      "value_date":["Value Date","Value date"],
+      "reference":["Reference Number","Reference","Transaction Number","Document Number","Receipt Number"],
+      "description":["Transaction Description","Description","Narration","Batch Name","Supplier / Customer Name"],
+      "debit":["Debit","Dr","Debit Amount"],
+      "credit":["Credit","Cr","Credit Amount"],
+      "amount":["Amount","Transaction Amount"],
+      "balance":["Running Balance","Balance","Closing Balance"],
+      "currency":["Currency"],
+    }
+    if not rows: raise ValueError("The uploaded file contains no transaction rows.")
+    batch=BankReconBatch(period_id=period.id,source_type=source_type,filename=filename,
+        uploaded_by=session.get("actor_name"),row_count=len(rows))
+    db.session.add(batch); db.session.flush()
+    count=0
+    for idx,row in enumerate(rows, start=2):
+        try:
+            d=_bank_recon_parse_date(_bank_recon_pick(row,aliases["date"]))
+            if d.strftime("%Y-%m") != period.period:
+                raise ValueError(f"Transaction date {d} is outside reconciliation month {period.period}")
+            debit=_bank_recon_money(_bank_recon_pick(row,aliases["debit"]))
+            credit=_bank_recon_money(_bank_recon_pick(row,aliases["credit"]))
+            amount_raw=_bank_recon_pick(row,aliases["amount"])
+            amount=_bank_recon_money(amount_raw) if amount_raw not in (None,"") else (credit-debit)
+            if amount==0 and debit==0 and credit==0: continue
+            ref=str(_bank_recon_pick(row,aliases["reference"]) or "").strip()
+            desc=str(_bank_recon_pick(row,aliases["description"]) or "").strip()
+            tx=BankReconTransaction(period_id=period.id,batch_id=batch.id,source_type=source_type,
+                transaction_date=d,value_date=(_bank_recon_parse_date(_bank_recon_pick(row,aliases["value_date"])) if _bank_recon_pick(row,aliases["value_date"]) else None),
+                reference=ref,normalized_reference=_bank_recon_normalize_ref(ref),description=desc,
+                debit=debit,credit=credit,amount=amount,
+                running_balance=(_bank_recon_money(_bank_recon_pick(row,aliases["balance"])) if _bank_recon_pick(row,aliases["balance"]) not in (None,"") else None),
+                currency=str(_bank_recon_pick(row,aliases["currency"]) or "TZS"))
+            db.session.add(tx); count+=1
+        except Exception as exc:
+            raise ValueError(f"Row {idx}: {exc}")
+    batch.row_count=count
+    period.status="Data Imported"
+    _bank_recon_audit(period.id,"Import",f"{source_type}: {filename}; {count} transactions")
+    return count
+
+@app.route("/bank-reconciliation")
+def bank_recon_home():
+    _bank_recon_access()
+    month=request.args.get("month") or datetime.utcnow().strftime("%Y-%m")
+    accounts=BankReconAccount.query.filter_by(active=True).order_by(BankReconAccount.account_name).all()
+    periods=BankReconPeriod.query.filter_by(period=month).all()
+    period_map={p.account_id:p for p in periods}
+    stats={"accounts":len(accounts),"reconciled":sum(1 for p in periods if p.status in ("Reconciled","Approved","Locked")),
+           "pending":sum(1 for p in periods if p.status not in ("Reconciled","Approved","Locked")),
+           "differences":sum(1 for p in periods if p.status=="Unreconciled")}
+    return render_template("bank_recon_home.html",accounts=accounts,period_map=period_map,month=month,stats=stats)
+
+@app.route("/bank-reconciliation/seed", methods=["POST"])
+def bank_recon_seed():
+    _bank_recon_admin()
+    for code,number,name,officer in BANK_RECON_SEED:
+        if not BankReconAccount.query.filter_by(account_code=code).first():
+            db.session.add(BankReconAccount(account_code=code,account_number=number,account_name=name,responsible_officer=officer))
+    db.session.commit(); flash("Bank and collection account master checked; existing accounts were preserved.","success")
+    return redirect(url_for("bank_recon_home"))
+
+@app.route("/bank-reconciliation/accounts", methods=["POST"])
+def bank_recon_account_add():
+    _bank_recon_admin()
+    code=request.form.get("account_code","").strip()
+    number=request.form.get("account_number","").strip()
+    name=request.form.get("account_name","").strip()
+    if not code or not number or not name or BankReconAccount.query.filter_by(account_code=code).first():
+        flash("Provide a unique account code, account number and account name.","danger")
+    else:
+        db.session.add(BankReconAccount(account_code=code,account_number=number,account_name=name,
+            responsible_officer=request.form.get("responsible_officer","").strip() or "Filbert",
+            gl_account_code=request.form.get("gl_account_code","").strip()))
+        db.session.commit(); flash("Account added.","success")
+    return redirect(url_for("bank_recon_home"))
+
+@app.route("/bank-reconciliation/account/<int:account_id>/period", methods=["GET","POST"])
+def bank_recon_period(account_id):
+    _bank_recon_access()
+    account=BankReconAccount.query.get_or_404(account_id)
+    month=request.values.get("month") or datetime.utcnow().strftime("%Y-%m")
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])",month): abort(400)
+    period=_bank_recon_period(account.id,month); db.session.commit()
+    if request.method=="POST":
+        if period.status in ("Approved","Locked"):
+            flash("This period is approved/locked. An Administrator must reopen it.","warning")
+            return redirect(url_for("bank_recon_period",account_id=account.id,month=month))
+        upload=request.files.get("file")
+        source=request.form.get("source_type","")
+        if source not in ("BANK","GL","CASHBOOK") or not upload or not upload.filename:
+            flash("Select a source type and upload a statement or cashbook file.","danger")
+        else:
+            try:
+                rows=_bank_recon_read_file(upload)
+                count=_bank_recon_import_rows(period,source,secure_filename(upload.filename),rows)
+                db.session.commit(); flash(f"Imported {count} transactions.","success")
+            except Exception as exc:
+                db.session.rollback(); flash(f"Import failed; no rows from this batch were committed: {exc}","danger")
+        return redirect(url_for("bank_recon_period",account_id=account.id,month=month))
+    txs=BankReconTransaction.query.filter_by(period_id=period.id).order_by(BankReconTransaction.transaction_date.desc(),BankReconTransaction.id.desc()).all()
+    exceptions=BankReconException.query.filter_by(period_id=period.id).order_by(BankReconException.created_at.desc()).all()
+    matches=BankReconMatch.query.filter_by(period_id=period.id).all()
+    bank_count=sum(1 for t in txs if t.source_type=="BANK")
+    book_count=sum(1 for t in txs if t.source_type in ("GL","CASHBOOK"))
+    return render_template("bank_recon_period.html",account=account,period=period,txs=txs,exceptions=exceptions,
+        matches=matches,bank_count=bank_count,book_count=book_count,categories=BANK_RECON_EXCEPTION_CATEGORIES)
+
+@app.route("/bank-reconciliation/period/<int:period_id>/match", methods=["POST"])
+def bank_recon_match(period_id):
+    _bank_recon_access()
+    period=BankReconPeriod.query.get_or_404(period_id)
+    if period.status in ("Approved","Locked"): abort(403)
+    tolerance=max(0,min(10,int(request.form.get("tolerance",period.date_tolerance) or 3)))
+    period.date_tolerance=tolerance
+    bank=BankReconTransaction.query.filter_by(period_id=period.id,source_type="BANK",match_status="Unmatched").all()
+    books=BankReconTransaction.query.filter(BankReconTransaction.period_id==period.id,
+        BankReconTransaction.source_type.in_(["GL","CASHBOOK"]),BankReconTransaction.match_status=="Unmatched").all()
+    used=set(); made=0
+    for b in bank:
+        candidates=[]
+        for g in books:
+            if g.id in used or abs(_Decimal(str(b.amount))-_Decimal(str(g.amount)))>_Decimal("0.01"): continue
+            delta=abs((b.transaction_date-g.transaction_date).days)
+            if b.normalized_reference and b.normalized_reference==g.normalized_reference:
+                candidates.append((0 if delta<=tolerance else 1,delta,g,"Exact reference and amount" if delta<=tolerance else "Reference and amount; date outside tolerance"))
+            elif delta==0:
+                candidates.append((2,delta,g,"Exact amount and date"))
+            elif delta<=tolerance:
+                candidates.append((3,delta,g,"Exact amount within date tolerance"))
+        candidates.sort(key=lambda x:(x[0],x[1]))
+        if candidates:
+            best=candidates[0]
+            # Any equally ranked candidate is ambiguous and remains for manual review.
+            equally=[c for c in candidates if c[:2]==best[:2]]
+            if len(equally)>1:
+                b.match_status="Pending Review"
+                continue
+            g=best[2]
+            match=BankReconMatch(period_id=period.id,method=best[3],
+                confidence="Exact Match" if best[0]==0 else ("High Confidence" if best[0] in (1,2) else "Needs Review"),
+                amount=abs(_Decimal(str(b.amount))),created_by=session.get("actor_name"))
+            db.session.add(match); db.session.flush()
+            db.session.add_all([BankReconMatchItem(match_id=match.id,transaction_id=b.id),
+                                BankReconMatchItem(match_id=match.id,transaction_id=g.id)])
+            b.match_status="Matched"; g.match_status="Matched"; used.add(g.id); made+=1
+    period.status="Pending Review" if any(t.match_status=="Pending Review" for t in bank) else "Matching in Progress"
+    _bank_recon_audit(period.id,"Automatic matching",f"{made} pairs; tolerance {tolerance} days")
+    db.session.commit(); flash(f"Created {made} automatic matches. Ambiguous candidates were left for review.","success")
+    return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+
+@app.route("/bank-reconciliation/period/<int:period_id>/exception", methods=["POST"])
+def bank_recon_exception(period_id):
+    _bank_recon_access()
+    period=BankReconPeriod.query.get_or_404(period_id)
+    if period.status in ("Approved","Locked"): abort(403)
+    tid=request.form.get("transaction_id",type=int)
+    tx=BankReconTransaction.query.filter_by(id=tid,period_id=period.id).first() if tid else None
+    category=request.form.get("category","Unidentified Transactions")
+    if category not in BANK_RECON_EXCEPTION_CATEGORIES: abort(400)
+    ex=BankReconException(period_id=period.id,transaction_id=tx.id if tx else None,category=category,
+        explanation=request.form.get("explanation",""),responsible_officer=request.form.get("responsible_officer",""),
+        expected_resolution_date=(_bank_recon_parse_date(request.form["expected_resolution_date"]) if request.form.get("expected_resolution_date") else None))
+    db.session.add(ex)
+    if tx: tx.match_status="Exception"
+    period.status="Pending Review"
+    _bank_recon_audit(period.id,"Exception created",category)
+    db.session.commit(); flash("Exception recorded.","success")
+    return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+
+@app.route("/bank-reconciliation/exception/<int:exception_id>/status", methods=["POST"])
+def bank_recon_exception_status(exception_id):
+    _bank_recon_access()
+    ex=BankReconException.query.get_or_404(exception_id)
+    if ex.status in ("Approved","Carried Forward"): abort(403)
+    status=request.form.get("status","")
+    if status not in ("Open","Under Review","Resolved","Carried Forward"): abort(400)
+    ex.status=status; _bank_recon_audit(ex.period_id,"Exception status",f"{ex.id}: {status}")
+    db.session.commit(); return redirect(url_for("bank_recon_period",account_id=BankReconPeriod.query.get(ex.period_id).account_id,month=BankReconPeriod.query.get(ex.period_id).period))
+
+@app.route("/bank-reconciliation/period/<int:period_id>/statement")
+def bank_recon_statement(period_id):
+    _bank_recon_access()
+    period=BankReconPeriod.query.get_or_404(period_id)
+    txs=BankReconTransaction.query.filter_by(period_id=period.id).all()
+    bank=[t for t in txs if t.source_type=="BANK"]
+    books=[t for t in txs if t.source_type in ("GL","CASHBOOK")]
+    bank.sort(key=lambda t:(t.transaction_date,t.id))
+    books.sort(key=lambda t:(t.transaction_date,t.id))
+    bank_closing=next((t.running_balance for t in reversed(bank) if t.running_balance is not None),None)
+    book_closing=next((t.running_balance for t in reversed(books) if t.running_balance is not None),None)
+    bank_unmatched=[t for t in bank if t.match_status!="Matched"]
+    book_unmatched=[t for t in books if t.match_status!="Matched"]
+    exceptions=BankReconException.query.filter_by(period_id=period.id).all()
+    return render_template("bank_recon_statement.html",period=period,account=BankReconAccount.query.get(period.account_id),
+        bank_closing=bank_closing,book_closing=book_closing,bank_unmatched=bank_unmatched,book_unmatched=book_unmatched,
+        exceptions=exceptions,difference=(None if bank_closing is None or book_closing is None else _Decimal(str(bank_closing))-_Decimal(str(book_closing))))
+
+@app.route("/bank-reconciliation/period/<int:period_id>/submit", methods=["POST"])
+def bank_recon_submit(period_id):
+    _bank_recon_access()
+    p=BankReconPeriod.query.get_or_404(period_id)
+    if p.status in ("Approved","Locked"): abort(403)
+    open_ex=BankReconException.query.filter(BankReconException.period_id==p.id,
+        BankReconException.status.notin_(["Resolved","Approved"])).count()
+    pending=BankReconTransaction.query.filter_by(period_id=p.id,match_status="Pending Review").count()
+    if open_ex or pending:
+        flash(f"Cannot submit: {open_ex} open exception(s) and {pending} pending match(es) require review.","danger")
+    else:
+        p.status="Pending Approval"; p.prepared_by=session.get("actor_name")
+        db.session.add(BankReconApproval(period_id=p.id,action="Submitted",actor=session.get("actor_name")))
+        _bank_recon_audit(p.id,"Submitted for approval")
+        db.session.commit(); flash("Reconciliation submitted for approval.","success")
+    return redirect(url_for("bank_recon_period",account_id=p.account_id,month=p.period))
+
+@app.route("/bank-reconciliation/period/<int:period_id>/approval", methods=["POST"])
+def bank_recon_approval(period_id):
+    _bank_recon_admin()
+    p=BankReconPeriod.query.get_or_404(period_id)
+    action=request.form.get("action")
+    if p.status!="Pending Approval" or action not in ("Approve","Return"):
+        flash("Only submitted reconciliations can be approved or returned.","warning")
+    else:
+        if action=="Approve":
+            p.status="Approved"; p.approved_by=session.get("actor_name")
+        else: p.status="Pending Review"
+        db.session.add(BankReconApproval(period_id=p.id,action=action,comments=request.form.get("comments",""),actor=session.get("actor_name")))
+        _bank_recon_audit(p.id,action,request.form.get("comments",""))
+        db.session.commit(); flash(f"Reconciliation {action.lower()}d.","success")
+    return redirect(url_for("bank_recon_period",account_id=p.account_id,month=p.period))
+
+@app.route("/bank-reconciliation/period/<int:period_id>/lock", methods=["POST"])
+def bank_recon_lock(period_id):
+    _bank_recon_admin()
+    p=BankReconPeriod.query.get_or_404(period_id)
+    if p.status!="Approved": abort(400)
+    p.status="Locked"; _bank_recon_audit(p.id,"Period locked")
+    db.session.commit(); flash("Approved reconciliation locked.","success")
+    return redirect(url_for("bank_recon_period",account_id=p.account_id,month=p.period))
+
+@app.route("/bank-reconciliation/period/<int:period_id>/export")
+def bank_recon_export(period_id):
+    _bank_recon_access()
+    p=BankReconPeriod.query.get_or_404(period_id)
+    txs=BankReconTransaction.query.filter_by(period_id=p.id).all()
+    wb=Workbook(); ws=wb.active; ws.title="Transactions"
+    ws.append(["Source","Date","Value Date","Reference","Description","Debit","Credit","Amount","Status"])
+    for t in txs: ws.append([t.source_type,t.transaction_date,t.value_date,t.reference,t.description,float(t.debit or 0),float(t.credit or 0),float(t.amount or 0),t.match_status])
+    exws=wb.create_sheet("Exceptions"); exws.append(["Category","Explanation","Responsible Officer","Expected Resolution","Status"])
+    for e in BankReconException.query.filter_by(period_id=p.id).all(): exws.append([e.category,e.explanation,e.responsible_officer,e.expected_resolution_date,e.status])
+    data=BytesIO(); wb.save(data); data.seek(0)
+    return send_file(data,mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",as_attachment=True,
+        download_name=f"Bank_Reconciliation_{p.period}_{p.id}.xlsx")
+
 
 @app.context_processor
 def inject_globals():
     unread_notification_count = 0
-    if session.get("role") == "tax":
+    if session.get("role") in ("tax", "admin"):
         try:
             actor = _tax_actor_name()
             read_ids = db.session.query(InAppNotificationRead.notification_id).filter_by(actor_name=actor)
@@ -2854,28 +5350,59 @@ def _run_safe_startup_migrations():
             return
 
         columns = {column["name"] for column in inspector.get_columns("portal_email_logs")}
-        if "module" not in columns:
-            logger.warning("Applying startup migration: adding portal_email_logs.module")
-            with db.engine.begin() as connection:
-                connection.execute(text(
-                    "ALTER TABLE portal_email_logs "
-                    "ADD COLUMN module VARCHAR(80) NOT NULL DEFAULT 'general'"
-                ))
-
-        # Keep any legacy NULL values safe if the column was previously added
-        # manually without a NOT NULL constraint.
+        # Additive compatibility migration for legacy email-log tables.
+        # Existing rows and all unrelated tables are preserved.
+        required_columns = {
+            "module": "VARCHAR(80)",
+            "event_key": "VARCHAR(100)",
+            "reference_id": "INTEGER",
+            "recipient": "VARCHAR(1000)",
+            "subject": "VARCHAR(255)",
+            "status": "VARCHAR(30)",
+            "attempts": "INTEGER",
+            "error_message": "VARCHAR(2000)",
+            "created_at": "TIMESTAMP",
+            "sent_at": "TIMESTAMP",
+        }
         with db.engine.begin() as connection:
+            for column_name, sql_type in required_columns.items():
+                if column_name not in columns:
+                    logger.warning("Applying additive migration: portal_email_logs.%s", column_name)
+                    connection.execute(text(
+                        f"ALTER TABLE portal_email_logs ADD COLUMN {column_name} {sql_type}"
+                    ))
+            # Populate safe values for legacy rows before application reads them.
             connection.execute(text(
-                "UPDATE portal_email_logs SET module = 'general' WHERE module IS NULL"
+                "UPDATE portal_email_logs SET module='general' WHERE module IS NULL"
             ))
-            if db.engine.dialect.name == "postgresql":
-                connection.execute(text(
-                    "ALTER TABLE portal_email_logs ALTER COLUMN module SET NOT NULL"
-                ))
             connection.execute(text(
-                "CREATE INDEX IF NOT EXISTS ix_portal_email_logs_module "
-                "ON portal_email_logs (module)"
+                "UPDATE portal_email_logs SET event_key='legacy' WHERE event_key IS NULL"
             ))
+            connection.execute(text(
+                "UPDATE portal_email_logs SET recipient='UNKNOWN' WHERE recipient IS NULL"
+            ))
+            connection.execute(text(
+                "UPDATE portal_email_logs SET subject='Legacy notification' WHERE subject IS NULL"
+            ))
+            connection.execute(text(
+                "UPDATE portal_email_logs SET status='unknown' WHERE status IS NULL"
+            ))
+            connection.execute(text(
+                "UPDATE portal_email_logs SET attempts=0 WHERE attempts IS NULL"
+            ))
+            connection.execute(text(
+                "UPDATE portal_email_logs SET created_at=CURRENT_TIMESTAMP WHERE created_at IS NULL"
+            ))
+            connection.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_portal_email_logs_module ON portal_email_logs (module)"
+            ))
+            connection.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_portal_email_logs_event_key ON portal_email_logs (event_key)"
+            ))
+            connection.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_portal_email_logs_status ON portal_email_logs (status)"
+            ))
+        logger.info("Portal email log schema compatibility check completed")
         logger.info("Portal email log schema check completed")
     except Exception:
         # Do not prevent the whole portal from starting; the traceback is
@@ -2883,8 +5410,92 @@ def _run_safe_startup_migrations():
         logger.exception("Portal email log startup migration failed")
 
 
+def _ensure_cettp_schema():
+    """Create missing CETTP tables only when the target is recognisably CETTP.
+
+    An empty database is allowed for a first installation. A non-empty database
+    containing no CETTP anchor tables is treated as a likely wrong/shared DB and
+    startup fails closed instead of creating a second empty application schema.
+    Existing tables and rows are never dropped, truncated or rewritten here.
+    """
+    try:
+        before = set(inspect(db.engine).get_table_names())
+        anchors = {"cettp_users", "case", "efd_recon_batches"}
+        if before and not (before & anchors):
+            raise RuntimeError(
+                "Connected database is non-empty but no CETTP anchor table was found. "
+                "Refusing automatic table creation; verify DATABASE_URL before deployment."
+            )
+        db.create_all()  # SQLAlchemy checkfirst creates missing tables only.
+        after = set(inspect(db.engine).get_table_names())
+        created = sorted(after - before)
+        if created:
+            logger.warning("CETTP safe schema check created missing tables: %s", ", ".join(created))
+        else:
+            logger.info("CETTP safe schema check: all model tables already exist")
+        return True
+    except Exception:
+        logger.exception("CETTP safe schema check failed; verify DATABASE_URL and restore point before proceeding")
+        raise
+
+
 with app.app_context():
-    db.create_all()
+    _ensure_cettp_schema()
+    # Seed only missing standard bank accounts; never overwrite administrator edits.
+    try:
+        for _code, _number, _name, _officer in BANK_RECON_SEED:
+            if not BankReconAccount.query.filter_by(account_code=_code).first():
+                db.session.add(BankReconAccount(account_code=_code, account_number=_number,
+                    account_name=_name, responsible_officer=_officer))
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        logger.exception("Bank reconciliation account seed could not be completed")
+    # Bootstrap the designated environment administrator without overwriting a healthy
+    # active Admin password on every restart. Repair only this configured account.
+    bootstrap_email = os.environ.get("CETTP_ADMIN_EMAIL", "").strip().lower()
+    bootstrap_password = os.environ.get("CETTP_ADMIN_PASSWORD", "")
+    bootstrap_name = os.environ.get("CETTP_ADMIN_NAME", "CETTP Administrator").strip() or "CETTP Administrator"
+    if bootstrap_email and len(bootstrap_password) >= 8:
+        bootstrap_user = CETTPUser.query.filter(func.lower(CETTPUser.email) == bootstrap_email).first()
+        if bootstrap_user is None:
+            bootstrap_user = CETTPUser(
+                email=bootstrap_email, full_name=bootstrap_name, role="admin",
+                password_hash=generate_password_hash(bootstrap_password), active=True,
+                must_change_password=False, created_by="environment bootstrap"
+            )
+            db.session.add(bootstrap_user)
+            db.session.commit()
+            logger.info("Environment administrator account created")
+        elif not bootstrap_user.active or bootstrap_user.role != "admin":
+            bootstrap_user.active = True
+            bootstrap_user.role = "admin"
+            bootstrap_user.password_hash = generate_password_hash(bootstrap_password)
+            bootstrap_user.must_change_password = False
+            if not bootstrap_user.full_name:
+                bootstrap_user.full_name = bootstrap_name
+            db.session.commit()
+            logger.warning("Configured environment administrator account was repaired")
+    elif bootstrap_email and bootstrap_password and len(bootstrap_password) < 8:
+        logger.warning("Initial Admin bootstrap skipped: CETTP_ADMIN_PASSWORD must be at least 8 characters")
+    elif bool(bootstrap_email) != bool(bootstrap_password):
+        logger.warning("Initial Admin bootstrap skipped: CETTP_ADMIN_EMAIL and CETTP_ADMIN_PASSWORD must both be set")
+    # Additive schema updates for the WHT TIN Matching enhancements.
+    try:
+        inspector=inspect(db.engine)
+        with db.engine.begin() as connection:
+            if inspector.has_table('wht_tin_batch') and 'period' not in {c['name'] for c in inspector.get_columns('wht_tin_batch')}:
+                connection.execute(text('ALTER TABLE wht_tin_batch ADD COLUMN period VARCHAR(7)'))
+            if inspector.has_table('supplier_tin_master') and 'created_import_batch_id' not in {c['name'] for c in inspector.get_columns('supplier_tin_master')}:
+                connection.execute(text('ALTER TABLE supplier_tin_master ADD COLUMN created_import_batch_id INTEGER'))
+            if inspector.has_table('efd_recon_rows'):
+                efd_columns = {c['name'] for c in inspector.get_columns('efd_recon_rows')}
+                if 'premium_ex_vat' not in efd_columns:
+                    connection.execute(text('ALTER TABLE efd_recon_rows ADD COLUMN premium_ex_vat NUMERIC(20,2)'))
+                if 'vat_amount' not in efd_columns:
+                    connection.execute(text('ALTER TABLE efd_recon_rows ADD COLUMN vat_amount NUMERIC(20,2)'))
+    except Exception:
+        logger.exception('WHT TIN Matching additive migration failed')
     _run_safe_startup_migrations()
 
 if __name__ == "__main__":

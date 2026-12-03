@@ -1,14 +1,21 @@
-{% extends "base.html" %}{% block title %}Welcome | CETTP{% endblock %}
+{% extends "base.html" %}{% block title %}CETTP | Sign in{% endblock %}
 {% block content %}
-<section class="welcome-banner">
- <div class="welcome-copy"><div class="eyebrow light">INSURANCE TAX OPERATIONS</div><h1>Welcome to Britam CETTP</h1><p>Manage tax compliance, policy cancellation and endorsement controls, EFD invoice support and filing deadlines from one integrated portal.</p></div>
- <div class="banner-art"><div class="banner-circle circle-one"></div><div class="banner-circle circle-two"></div><div class="document-illustration"><span class="doc-line long"></span><span class="doc-line"></span><span class="doc-line short"></span><div class="doc-stamp">✓</div></div></div>
+<section class="login-stage">
+ <div class="login-brand-panel">
+  <div class="login-brand-lockup"><span class="login-brand-mark">B</span><span>BRITAM<small>INSURANCE · TANZANIA</small></span></div>
+  <div class="login-brand-copy"><span class="login-eyebrow">CORPORATE TAX OPERATIONS</span><h1>Tax compliance.<br>Under control.</h1><p>A central workspace for tax administration, reconciliation, requests and compliance oversight.</p></div>
+  <div class="login-brand-footer"><span class="brand-stripe"><i></i><i></i><i></i></span><span>With you every step of the way.</span></div>
+ </div>
+ <div class="login-choice-panel">
+  <div class="login-choice-inner"><div class="login-eyebrow dark">CETTP · SECURE WORKSPACE</div><h2>Welcome to CETTP</h2><p class="login-lead">Sign in using your Britam work email and assigned password.</p>
+   <div class="login-workspace-list">
+    <a class="login-workspace" href="{{ url_for('login') }}"><span class="login-workspace-icon staff"><i class="bi bi-person-workspace"></i></span><span><strong>Initiator</strong><small>Submit and track requests</small></span><i class="bi bi-arrow-up-right"></i></a>
+    <a class="login-workspace" href="{{ url_for('login') }}"><span class="login-workspace-icon tax"><i class="bi bi-shield-check"></i></span><span><strong>Tax Compliance</strong><small>Review, reconcile and manage tax activities</small></span><i class="bi bi-arrow-up-right"></i></a>
+    <a class="login-workspace" href="{{ url_for('efd_portal.dashboard') }}"><span class="login-workspace-icon efd"><i class="bi bi-receipt-cutoff"></i></span><span><strong>EFD Invoice</strong><small>Prepare and process invoice documents</small></span><i class="bi bi-arrow-up-right"></i></a>
+   </div>
+   <div class="login-security-note"><i class="bi bi-info-circle"></i><span>Access to each workspace is governed by its assigned access controls.</span></div>
+   <div class="login-version">CETTP V3.6.2 <span>·</span> Internal use only</div>
+  </div>
+ </div>
 </section>
-<div class="page-intro"><div><div class="eyebrow">GET STARTED</div><h2 class="page-title">Choose a service</h2><p class="text-muted mb-0">Select a workspace or the EFD-to-Invoice service you need.</p></div></div>
-<div class="row g-4">
- <div class="col-lg-4"><div class="role-card role-initiator"><div class="role-card-top"><div class="role-icon">＋</div><span class="role-label">REQUEST CREATION</span></div><h2>Initiator Workspace</h2><p>Create a new policy cancellation or endorsement, capture customer and invoice details, and submit the request for Tax Compliance review.</p><ul class="feature-list"><li>Submit cancellation requests</li><li>Submit endorsement requests</li><li>Receive a unique tracking reference</li></ul><a class="btn btn-primary btn-lg w-100" href="{{ url_for('enter_initiator_role') }}">Enter as Initiator <span class="float-end">→</span></a></div></div>
- <div class="col-lg-4"><div class="role-card role-tax"><div class="role-card-top"><div class="role-icon green-icon">✓</div><span class="role-label green-label">CONTROL &amp; COMPLIANCE</span></div><h2>Tax Compliance Workspace</h2><p>Review requests, maintain tax documents, track TRA submissions and approvals, and record final closure.</p><ul class="feature-list"><li>Manage tax and TRA statuses</li><li>Track credit notes and replacement invoices</li><li>Maintain case history and oversight</li></ul><a class="btn btn-dark btn-lg w-100" href="{{ url_for('enter_tax_role') }}">Open Tax Workspace <span class="float-end">→</span></a></div></div>
- <div class="col-lg-4"><div class="role-card role-efd"><div class="role-card-top"><div class="role-icon" style="background:#e8f4ff;color:#0874d1">▣</div><span class="role-label">INVOICE SUPPORT</span></div><h2>EFD-to-Invoice Portal</h2><p>Upload a Word invoice, add the TRA verification code and receipt time, and generate a document with EFD verification details and a QR code.</p><ul class="feature-list"><li>Process .docx invoice templates</li><li>Generate TRA verification QR details</li><li>Review processing history</li></ul><a class="btn btn-primary btn-lg w-100" href="{{ url_for('efd_portal.dashboard') }}">Open EFD Portal <span class="float-end">→</span></a></div></div>
-
-</div>
 {% endblock %}

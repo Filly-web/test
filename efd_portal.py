@@ -31,6 +31,13 @@ MAX_CONTENT_LENGTH = 15 * 1024 * 1024  # 15 MB
 
 efd_bp = Blueprint("efd_portal", __name__, template_folder=str(TEMPLATE_DIR))
 
+@efd_bp.before_request
+def require_cettp_login_for_efd_portal():
+    if request.endpoint == "efd_portal.britam_logo":
+        return None
+    if not session.get("role"):
+        return redirect(url_for("login", next=request.path))
+
 
 def get_db():
     conn = sqlite3.connect(DATABASE)
@@ -220,7 +227,8 @@ def dashboard():
             "FROM processing_history ORDER BY id DESC LIMIT 8"
         ).fetchall()
 
-    return render_template("efd_portal/index.html", total=total, today=today, recent=recent)
+    return render_template("efd_portal/index.html", total=total, today=today, recent=recent,
+                           return_request_id=request.args.get("return_request_id", type=int))
 
 
 @efd_bp.route("/process", methods=["POST"])
@@ -468,6 +476,28 @@ def history():
             FROM processing_history ORDER BY id DESC LIMIT 250
         """).fetchall()
     return render_template("efd_portal/history.html", rows=rows)
+
+
+@efd_bp.route("/history/<int:record_id>/delete", methods=["POST"])
+def delete_history_record(record_id):
+    # Processing-history cleanup is restricted to Tax Compliance and Admin.
+    if session.get("role") not in ("tax", "admin"):
+        abort(403)
+    try:
+        with get_db() as conn:
+            cursor = conn.execute(
+                "DELETE FROM processing_history WHERE id = ?", (record_id,)
+            )
+            if cursor.rowcount != 1:
+                flash("The selected processing-history record was not found.", "warning")
+            else:
+                flash("The processed-invoice history record was deleted.", "success")
+    except Exception:
+        current_app.logger.exception(
+            "Unable to delete EFD processing history record id=%s", record_id
+        )
+        flash("The processing-history record could not be deleted. Contact the administrator.", "error")
+    return redirect(url_for("efd_portal.history"))
 
 
 @efd_bp.app_errorhandler(413)
